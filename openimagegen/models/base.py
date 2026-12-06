@@ -16,6 +16,46 @@ from PIL import Image
 
 logger = logging.getLogger("OpenImageGen.models.base")
 
+# Approximate fp16 resident footprint per adapter family (GB), used to decide
+# full-GPU residency vs CPU offload *before* loading. Underestimating causes the
+# Windows CUDA sysmem-fallback OOM seen with FLUX on a 12 GB card, so these are
+# deliberately conservative. Unknown types return None and default to offload.
+_FP16_RESIDENT_GB = {
+    "stable_diffusion": 4.0,
+    "stable_diffusion_xl": 8.0,
+    "stable_diffusion_3": 18.0,
+    "flux": 24.0,
+    "flux_gguf": 20.0,
+    "pixart_sigma": 8.0,
+    "sana": 6.0,
+    "kandinsky": 8.0,
+    "qwen_image": 56.0,
+    "qwen_image_edit": 56.0,
+    "qwen_image_layered": 56.0,
+}
+
+# Headroom reserved above the resident estimate for activations/VAE decode.
+_VRAM_HEADROOM_GB = 2.0
+
+
+def _estimate_resident_gb(type_name: str, overrides: Dict[str, Any]) -> Optional[float]:
+    """Return a conservative fp16 VRAM estimate for a model family, or None."""
+    base = _FP16_RESIDENT_GB.get(type_name)
+    if base is None:
+        return None
+    if type_name == "flux_gguf":
+        quant = str(
+            overrides.get("gguf_filename") or overrides.get("quantization") or ""
+        ).upper()
+        for marker, transformer_gb in (
+            ("Q2_K", 4.0), ("Q4_K_S", 6.8), ("Q4_0", 6.8),
+            ("Q5", 8.5), ("Q6", 10.5), ("Q8_0", 12.7),
+        ):
+            if marker in quant:
+                # Quantization covers the transformer only; encoders + VAE remain.
+                return transformer_gb + 12.0
+    return base
+
 
 def create_progress_tqdm(callback):
     if callback is None:
@@ -91,20 +131,45 @@ class BaseModelAdapter(ABC):
             pipeline.to(device)
             return pipeline
 
-        try:
-            pipeline.to(device)
-            logger.info(f"[{self.type_name}] Pipeline resident on {device} (full GPU).")
-            return pipeline
-        except (RuntimeError, torch.cuda.OutOfMemoryError) as error:
-            if not hasattr(pipeline, "enable_model_cpu_offload"):
-                raise
-            logger.warning(
-                f"[{self.type_name}] Full-GPU placement failed ({error}); "
-                "falling back to CPU offload (slower, layers streamed per step)."
+        # Offload decision is made by size, not by catching a late OOM: on
+        # Windows, ``.to('cuda')`` silently spills into shared system memory and
+        # only fails much later inside a sub-module (e.g. the T5 encoder). An
+        # explicit estimate avoids that trap entirely.
+        total_gb = torch.cuda.get_device_properties(device).total_memory / 1024**3
+        estimate = _estimate_resident_gb(
+            getattr(self, "type_name", ""), getattr(self, "config_overrides", {}) or {}
+        )
+        fits = estimate is not None and estimate + _VRAM_HEADROOM_GB <= total_gb
+
+        if fits:
+            try:
+                pipeline.to(device)
+                logger.info(
+                    f"[{self.type_name}] Pipeline resident on {device} "
+                    f"(full GPU; ~{estimate:.1f} GB of {total_gb:.1f} GB)."
+                )
+                return pipeline
+            except (RuntimeError, torch.cuda.OutOfMemoryError) as error:
+                logger.warning(f"[{self.type_name}] Full-GPU placement failed: {error}")
+                torch.cuda.empty_cache()
+
+        if hasattr(pipeline, "enable_model_cpu_offload"):
+            reason = (
+                "model does not fit VRAM" if estimate is not None else "unknown model size"
             )
-            torch.cuda.empty_cache()
-            pipeline.enable_model_cpu_offload()
-            return pipeline
+            logger.info(
+                f"[{self.type_name}] Using CPU offload ({reason}; slow — layers "
+                "stream over PCIe each step). A quantized/GGUF or smaller variant "
+                "will run fully on GPU."
+            )
+            try:
+                pipeline.enable_model_cpu_offload()
+                return pipeline
+            except Exception as error:
+                logger.warning(f"[{self.type_name}] CPU offload failed: {error}")
+
+        pipeline.to(device)
+        return pipeline
 
     def supports_param(self, param_name: str) -> bool:
         return param_name in {

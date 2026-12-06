@@ -478,6 +478,7 @@ async def get_models() -> Dict:
             "key": key,
             "type": model_type,
             "name": info.get("name", ""),
+            "label": info.get("label", ""),
             "loaded": key in svc.pipelines,
             "downloaded": svc._is_model_downloaded(key),
             "supports_negative_prompt": supports_neg,

@@ -88,6 +88,21 @@ type = "stable_diffusion_xl"
 name = "segmind/tiny-sd"
 type = "stable_diffusion"
 
+[models.bk_sdm_tiny]
+name = "nota-ai/bk-sdm-tiny"
+type = "stable_diffusion"
+label = "BK-SDM Tiny (small)"
+
+[models.lcm_dreamshaper]
+name = "SimianLuo/LCM_Dreamshaper_v7"
+type = "stable_diffusion"
+label = "LCM Dreamshaper (4-step)"
+
+[models.segmind_vega]
+name = "segmind/Segmind-Vega"
+type = "stable_diffusion_xl"
+label = "Segmind Vega (small SDXL)"
+
 [models.ssd_1b]
 name = "segmind/SSD-1B"
 type = "stable_diffusion_xl"

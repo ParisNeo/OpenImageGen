@@ -7,6 +7,7 @@ from openimagegen.models import get_registry
 from openimagegen.models.pixart import PixArtSigmaAdapter
 from openimagegen.models.sana import SanaAdapter
 from openimagegen.models.stable_diffusion_3 import StableDiffusion3Adapter
+from openimagegen.models.base import _estimate_resident_gb
 from openimagegen.models.flux import _invoke_pipeline
 from openimagegen.models.qwen_image import QwenImageEditAdapter, QwenImageLayeredAdapter
 
@@ -116,3 +117,18 @@ def test_flux_translates_legacy_callback_and_drops_unexpected_kwargs():
     assert result == ["image"]
     assert pipeline.callback_seen is True
     assert steps_seen == [0]
+
+
+def test_vram_estimate_distinguishes_fitting_and_oversized_families():
+    """12 GB card: SD/SDXL fit fully; FLUX and SD3 must offload."""
+    headroom = 2.0
+    assert _estimate_resident_gb("stable_diffusion", {}) + headroom <= 12
+    assert _estimate_resident_gb("stable_diffusion_xl", {}) + headroom <= 12
+    assert _estimate_resident_gb("flux", {}) + headroom > 12
+    assert _estimate_resident_gb("stable_diffusion_3", {}) + headroom > 12
+
+
+def test_vram_estimate_accounts_for_gguf_quantization():
+    q4 = _estimate_resident_gb("flux_gguf", {"gguf_filename": "x-Q4_K_S.gguf"})
+    q8 = _estimate_resident_gb("flux_gguf", {"gguf_filename": "x-Q8_0.gguf"})
+    assert q4 < q8

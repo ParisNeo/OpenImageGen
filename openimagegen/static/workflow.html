@@ -652,6 +652,54 @@ function sourceOutput(reference) {
     return slot || NODE_SPECS[getNode(id)?.type]?.outputs?.[0]?.slot;
 }
 function getModel(key) { return state.models.find(model => model.key === key); }
+
+// Human-friendly family labels used to group the model picker by type.
+const MODEL_TYPE_LABELS = {
+    stable_diffusion: 'SD 1.5 (small)',
+    stable_diffusion_xl: 'SDXL',
+    stable_diffusion_3: 'SD 3.5',
+    flux: 'FLUX',
+    flux_gguf: 'FLUX (GGUF, low-VRAM)',
+    sana: 'Sana (small)',
+    pixart_sigma: 'PixArt',
+    qwen_image: 'Qwen Image',
+    openai_image: 'Remote (OpenAI)',
+};
+const MODEL_TYPE_ORDER = [
+    'stable_diffusion', 'stable_diffusion_xl', 'sana', 'pixart_sigma',
+    'flux_gguf', 'flux', 'stable_diffusion_3', 'qwen_image', 'openai_image',
+];
+
+function modelOptionText(model) {
+    const base = model.label ? `${model.label} (${model.key})` : model.key;
+    return `${base}${model.downloaded ? '' : ' ? download'}`;
+}
+
+function populateModelSelect(select, models) {
+    const groups = new Map();
+    models.forEach(model => {
+        const type = model.type || 'unknown';
+        if (!groups.has(type)) groups.set(type, []);
+        groups.get(type).push(model);
+    });
+    const orderedTypes = [
+        ...MODEL_TYPE_ORDER.filter(t => groups.has(t)),
+        ...[...groups.keys()].filter(t => !MODEL_TYPE_ORDER.includes(t)),
+    ];
+    // A single family needs no grouping noise; keep a flat list.
+    if (orderedTypes.length <= 1) {
+        models.forEach(model => select.appendChild(new Option(modelOptionText(model), model.key)));
+        return;
+    }
+    orderedTypes.forEach(type => {
+        const optgroup = document.createElement('optgroup');
+        optgroup.label = MODEL_TYPE_LABELS[type] || type;
+        groups.get(type).forEach(model => {
+            optgroup.appendChild(new Option(modelOptionText(model), model.key));
+        });
+        select.appendChild(optgroup);
+    });
+}
 function nodeElement(id) { return [...els.world.querySelectorAll('.ws-node')].find(el => el.dataset.id === id); }
 
 function showToast(message, type = 'info', duration = 3500) {
@@ -1249,12 +1297,7 @@ function createNodeField(node, field) {
         input.addEventListener('input', () => updateParam(node, field.key, input.value));
     } else if (field.type === 'model') {
         input = document.createElement('select');
-        state.models.forEach(model => {
-            const option = document.createElement('option');
-            option.value = model.key;
-            option.textContent = `${model.key}${model.downloaded ? '' : ' · download'}`;
-            input.appendChild(option);
-        });
+        populateModelSelect(input, state.models);
         if (!state.models.length) input.appendChild(new Option('No models configured', ''));
         if (!node.params.model_name && state.models[0]) node.params.model_name = state.models[0].key;
         input.value = node.params.model_name || '';
@@ -1846,7 +1889,7 @@ function renderInspector() {
         if (field.type === 'textarea') input = document.createElement('textarea');
         else if (field.type === 'model') {
             input = document.createElement('select');
-            state.models.forEach(model => input.appendChild(new Option(model.key, model.key)));
+            populateModelSelect(input, state.models);
         } else if (field.type === 'select') {
             input = document.createElement('select');
             (field.options || []).forEach(option => input.appendChild(new Option(option.label, option.value)));
