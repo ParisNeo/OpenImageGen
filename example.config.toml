@@ -2,10 +2,16 @@
 [models]
 # Add your desired image generation models here
 # Format: <key> = {name = "huggingface_model_name", type = "pipeline_type"}
-# Supported types: "stable_diffusion", "stable_diffusion_xl", "kandinsky", "deepfloyd_if" (more can be added)
+# Supported types: "stable_diffusion", "stable_diffusion_xl", "stable_diffusion_3",
+# "pixart_sigma", "sana", "flux", "flux_gguf", "kandinsky", "qwen_image", "openai_image"
 stable_diffusion_1_5 = {name = "runwayml/stable-diffusion-v1-5", type = "stable_diffusion"}
 stable_diffusion_xl = {name = "stabilityai/stable-diffusion-xl-base-1.0", type = "stable_diffusion_xl"}
 # kandinsky = {name = "kandinsky-community/kandinsky-2-2-decoder", type = "kandinsky"} # Example
+
+# --- Small / lightweight models (fast to download, low VRAM) ---
+# tiny_sd   = {name = "segmind/tiny-sd", type = "stable_diffusion"}        # ~0.5B SD1.5, 512px
+# ssd_1b    = {name = "segmind/SSD-1B", type = "stable_diffusion_xl"}      # ~1.3B SDXL, 1024px
+# sana_600m = {name = "Efficient-Large-Model/Sana_600M_512px_diffusers", type = "sana"} # 512px
 
 [settings]
 default_model = "stable_diffusion_1_5" # Model to use if none specified in request
@@ -23,3 +29,36 @@ file_retention_time = 3600     # Time in seconds to keep generated files (1 hour
 guidance_scale = 7.5
 num_inference_steps = 50
 num_images_per_prompt = 1      # Default number of images to generate per prompt
+
+[jobs]
+# Job persistence backend. "memory" (default) keeps jobs in RAM and loses them
+# on restart; "sqlite" durably stores job state so status survives restarts.
+backend = "memory"
+# Optional explicit database file. Defaults to jobs.sqlite3 next to this config.
+# path = "./jobs.sqlite3"
+
+[auth]
+# Two modes:
+#   1) Single-user / local (default): enabled = false. The local caller is a
+#      silent admin, so no API key or "connect" step is required.
+#   2) Multi-user: enabled = true. Requests MUST send X-API-Key or an
+#      Authorization: Bearer token; per-user quotas apply. Optionally enable SSO.
+enabled = false
+allow_anonymous = true
+# When auth is disabled, treat the local caller as admin (single-user convenience).
+# Set false to make a disabled-auth server anonymous-but-unprivileged.
+anonymous_is_admin = true
+
+# Example multi-user accounts (only used when enabled = true).
+# [auth.users]
+# alice = { api_key = "change-me", is_admin = true, quota_per_hour = 200, max_concurrent_jobs = 2 }
+# bob   = { api_key = "bob-secret", quota_per_hour = 50, max_concurrent_jobs = 1 }
+
+# Optional single sign-on (only meaningful when enabled = true).
+# [auth.sso]
+# enabled = false
+# provider = "oidc"
+# issuer = "https://accounts.example.com"
+# client_id = "openimagegen"
+# client_secret_env = "OIG_SSO_CLIENT_SECRET"
+# admin_group = "admins"

@@ -10,15 +10,20 @@ streaming, static UI, image upload, and legacy routes.
 from __future__ import annotations
 
 import asyncio
+import copy
 import io
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from fastapi import (
     Depends,
@@ -35,8 +40,9 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image as PILImage
 
+from .artifact_signing import ensure_secret, sign_url, verify_signed_url
 from .auth import AuthManager, UserContext
-from .config import save_config
+from .config import migrate_model_cache, resolve_config_path, save_config
 from .gguf_catalog import GGUF_PRESETS, build_gguf_model_config
 from .schemas import (
     ImageGenerationRequest,
@@ -102,6 +108,16 @@ async def lifespan(app: FastAPI):
             logger.info(f"Auth enabled: {len(auth_manager.list_users())} API key(s) registered.")
         else:
             logger.info("Auth disabled — all requests resolve to admin/anonymous.")
+        try:
+            if ensure_secret(service.config):
+                save_config(service.config)
+                logger.info("Generated a new artifact-signing secret and persisted it.")
+        except Exception as error:
+            logger.warning(f"Could not persist artifact signing secret: {error}")
+        try:
+            _reload_subworkflow_nodes()
+        except Exception as error:
+            logger.warning(f"Could not register saved sub-workflows: {error}")
     except Exception as e:
         logger.critical(f"Service initialization failed: {e}", exc_info=True)
         raise
@@ -148,10 +164,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# API-key authentication travels in request headers, never cookies, so CORS
+# credential sharing is unnecessary. Reflecting credentials to every origin
+# would let any website ride an ambient session, so keep it disabled.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -257,21 +276,46 @@ def _parse_enhancement(text: str) -> tuple[str, Optional[str]]:
     return prompt_value.strip(), negative
 
 
+def _extract_api_token(
+    x_api_key: Optional[str],
+    authorization: Optional[str],
+) -> Optional[str]:
+    """Return the caller's API key from X-API-Key or Authorization: Bearer.
+
+    Shared by the HTTP dependency and the WebSocket upgrade handler so the
+    accepted credential formats stay in sync.
+    """
+    if x_api_key:
+        return x_api_key
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
 def get_current_user(
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     authorization: Optional[str] = Header(None),
 ) -> UserContext:
     """Resolve X-API-Key or Authorization: Bearer credentials."""
-    token = x_api_key
-    if not token and authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
+    token = _extract_api_token(x_api_key, authorization)
     if auth_manager is None:
-        return UserContext(user_id="anonymous", is_admin=True)
+        # No auth manager (e.g. early startup / tests): single-user local callers
+        # are administrators by default, matching [auth].anonymous_is_admin.
+        anonymous_admin = bool(
+            ((getattr(app.state, "config", None) or {}).get("auth", {}) or {}).get(
+                "anonymous_is_admin", True
+            )
+        )
+        return UserContext(user_id="anonymous", is_admin=anonymous_admin)
     return auth_manager.resolve(token)
 
 
 def _require_admin(user: UserContext) -> None:
-    if auth_manager is not None and auth_manager.enabled and not user.is_admin:
+    # Gate strictly on the resolved admin flag. Previously this bypassed the
+    # check whenever auth was disabled, so an unauthenticated anonymous caller
+    # could drive admin-only endpoints. Set [auth].anonymous_is_admin = true to
+    # intentionally restore trust-local behavior for a disabled-auth server.
+    if not user.is_admin:
         raise HTTPException(status_code=403, detail="Administrator access required.")
 
 
@@ -280,6 +324,25 @@ def _check_job_access(user: UserContext, job: JobStatus) -> None:
         return
     if not auth_manager.can_access(user, job.owner):
         raise HTTPException(status_code=403, detail="You do not have access to this job.")
+
+
+def _sign_image_urls(svc: ImageGenService, urls) -> list:
+    """Sign every internal artifact path with a fresh HMAC before exposing it."""
+    if not urls:
+        return []
+    return [sign_url(svc.config, url) for url in urls if url]
+
+
+def _sign_job_artifacts(svc: ImageGenService, job: JobStatus) -> JobStatus:
+    """Return a copy of ``job`` carrying freshly signed artifact URLs.
+
+    Signatures are re-issued on every read so they never age past their TTL
+    while a client is actively polling; the on-disk job record still stores raw
+    paths so nothing about persistence depends on time.
+    """
+    if not job.image_urls:
+        return job
+    return job.model_copy(update={"image_urls": _sign_image_urls(svc, job.image_urls)})
 
 
 def _submit_generation(
@@ -349,7 +412,7 @@ async def root_redirect():
 
 
 @app.get("/health")
-async def health_check() -> Dict:
+async def health_check(user: UserContext = Depends(get_current_user)) -> Dict:
     """Service health and configuration snapshot."""
     svc = _require_service()
     torch = __import__("torch")
@@ -383,6 +446,7 @@ async def health_check() -> Dict:
         "memory_info": svc.get_memory_info(),
         "hardware": svc.hardware,
         "auth_enabled": bool(auth_manager and auth_manager.enabled),
+        "is_admin": bool(getattr(user, "is_admin", False)),
         "max_concurrent_jobs_per_user": svc.max_concurrent_jobs_per_user,
         "prompt_enhancement": {
             "enabled": bool(svc.config.get("llm", {}).get("enabled", False)),
@@ -544,25 +608,38 @@ async def enhance_prompt(
         {"role": "user", "content": _build_enhance_user_message(request)},
     ]
 
-    try:
-        reply = await asyncio.to_thread(
-            chat_completion,
-            str(llm_cfg.get("base_url") or "http://127.0.0.1:11434/v1"),
-            model_id,
-            messages,
-            api_key_env=str(llm_cfg.get("api_key_env") or "OPENAI_API_KEY"),
-            timeout_seconds=int(llm_cfg.get("timeout_seconds", 60)),
-            verify_ssl=bool(llm_cfg.get("verify_ssl", True)),
-            temperature=float(llm_cfg.get("temperature", 0.7)),
-            max_tokens=int(llm_cfg.get("max_tokens", 512)),
-        )
-        enhanced_prompt, enhanced_negative = _parse_enhancement(reply)
-    except ValueError as error:
-        logger.warning(f"Prompt enhancement produced an unusable reply: {error}")
-        raise HTTPException(status_code=502, detail=f"Prompt enhancement failed: {error}") from error
-    except RuntimeError as error:
-        logger.warning(f"Prompt enhancement transport error: {error}")
-        raise HTTPException(status_code=502, detail=f"Prompt enhancement failed: {error}") from error
+    # Malformed JSON from instruction-following LLMs is not rare, and a single
+    # bad reply should not surface as a hard failure. Retry once with the same
+    # (already strict) system prompt before reporting an error.
+    last_error: Optional[Exception] = None
+    enhanced_prompt = ""
+    enhanced_negative: Optional[str] = None
+    for attempt in range(2):
+        try:
+            reply = await asyncio.to_thread(
+                chat_completion,
+                str(llm_cfg.get("base_url") or "http://127.0.0.1:11434/v1"),
+                model_id,
+                messages,
+                api_key_env=str(llm_cfg.get("api_key_env") or "OPENAI_API_KEY"),
+                timeout_seconds=int(llm_cfg.get("timeout_seconds", 60)),
+                verify_ssl=bool(llm_cfg.get("verify_ssl", True)),
+                temperature=float(llm_cfg.get("temperature", 0.7)),
+                max_tokens=int(llm_cfg.get("max_tokens", 512)),
+            )
+            enhanced_prompt, enhanced_negative = _parse_enhancement(reply)
+            last_error = None
+            break
+        except (ValueError, RuntimeError) as error:
+            last_error = error
+            logger.warning(
+                f"Prompt enhancement attempt {attempt + 1}/2 failed: {error}"
+            )
+
+    if last_error is not None:
+        raise HTTPException(
+            status_code=502, detail=f"Prompt enhancement failed: {last_error}"
+        ) from last_error
 
     if not supports_negative:
         enhanced_negative = None
@@ -694,6 +771,39 @@ async def install_gguf_preset(
     }
 
 
+@app.post("/v1/runtime/migrate-models")
+async def migrate_models(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: copy every cached model file to a new folder and repoint the cache.
+
+    Runs as a background job so a multi-GB move does not block the HTTP
+    response. On success the runtime ``model_cache_dir``, the persisted
+    ``config.toml``, and every ``HF_*`` cache env var point at the destination.
+    On any failure nothing changes, so the caller can safely retry. Poll the
+    returned ``job_id`` via ``GET /v1/downloads/{download_id}`` for progress.
+    """
+    _require_admin(user)
+    svc = _require_service()
+
+    destination = str(payload.get("destination", "") or "").strip()
+    if not destination:
+        raise HTTPException(status_code=400, detail="'destination' is required.")
+    move = bool(payload.get("move", True))
+
+    try:
+        job = svc.start_model_migration(destination, move=move)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not start migration: {error}"
+        ) from error
+
+    return {"status": "migration_started", "job_id": job.get("job_id"), "job": job}
+
+
 @app.get("/v1/downloads")
 async def list_downloads(user: UserContext = Depends(get_current_user)) -> Dict:
     """List observable model downloads, including queued and completed jobs."""
@@ -715,6 +825,339 @@ async def get_download(download_id: str, user: UserContext = Depends(get_current
 async def get_memory_info():
     svc = _require_service()
     return svc.get_memory_info()
+
+
+# ---------------------------------------------------------------------------
+# Settings (admin only)
+# ---------------------------------------------------------------------------
+
+def _sanitized_settings(svc: ImageGenService) -> Dict[str, Any]:
+    """Return the current editable configuration (never secrets)."""
+    llm_cfg = svc.config.get("llm", {}) or {}
+    server_cfg = svc.config.get("server", {}) or {}
+    auth_cfg = svc.config.get("auth", {}) or {}
+    return {
+        "server": {
+            "host": str(server_cfg.get("host", "127.0.0.1")),
+            "port": int(server_cfg.get("port", 9630)),
+            "enable_https": bool(server_cfg.get("enable_https", False)),
+            "https_port": int(server_cfg.get("https_port", 9631)),
+            "ssl_certfile": str(server_cfg.get("ssl_certfile", "")),
+            "ssl_keyfile": str(server_cfg.get("ssl_keyfile", "")),
+            "ssl_ca_file": str(server_cfg.get("ssl_ca_file", "")),
+            "cors_origins": list(server_cfg.get("cors_origins") or ["*"]),
+        },
+        "llm": {
+            "enabled": bool(llm_cfg.get("enabled", False)),
+            "base_url": str(llm_cfg.get("base_url") or "http://127.0.0.1:11434/v1"),
+            "model": str(llm_cfg.get("model") or ""),
+            "api_key_env": str(llm_cfg.get("api_key_env") or "OPENAI_API_KEY"),
+            "timeout_seconds": int(llm_cfg.get("timeout_seconds", 60)),
+            "verify_ssl": bool(llm_cfg.get("verify_ssl", True)),
+            "temperature": float(llm_cfg.get("temperature", 0.7)),
+            "max_tokens": int(llm_cfg.get("max_tokens", 512)),
+            "system_prompt": str(llm_cfg.get("system_prompt") or ""),
+        },
+        "auth": {
+            "enabled": bool(auth_cfg.get("enabled", False)),
+            "allow_anonymous": bool(auth_cfg.get("allow_anonymous", True)),
+            "anonymous_is_admin": bool(auth_cfg.get("anonymous_is_admin", True)),
+            "users": auth_manager.public_users() if auth_manager else [],
+            "sso": {
+                "enabled": bool((auth_cfg.get("sso") or {}).get("enabled", False)),
+                "provider": str((auth_cfg.get("sso") or {}).get("provider", "") or ""),
+                "issuer": str((auth_cfg.get("sso") or {}).get("issuer", "") or ""),
+                "client_id": str((auth_cfg.get("sso") or {}).get("client_id", "") or ""),
+                "client_secret_env": str((auth_cfg.get("sso") or {}).get("client_secret_env", "") or ""),
+                "admin_group": str((auth_cfg.get("sso") or {}).get("admin_group", "") or ""),
+                "scopes": list((auth_cfg.get("sso") or {}).get("scopes") or ["openid", "email", "profile"]),
+            },
+        },
+        "runtime": {
+            "default_model": svc.default_model,
+            "file_retention_time": int(svc.file_retention_time),
+            "cleanup_interval_seconds": int(svc.cleanup_interval_seconds),
+            "model_cache_dir": str(svc.model_cache_dir.resolve()),
+            "output_folder": str(svc.output_folder.resolve()),
+            "available_models": list(svc.models_config.keys()),
+        },
+        "execution": dict(svc.config.get("execution", {}) or {}),
+        "generation": dict(svc.config.get("generation", {}) or {}),
+        "plugins": {
+            "enabled": bool((svc.config.get("plugins") or {}).get("enabled", False)),
+            "paths": [str(path) for path in ((svc.config.get("plugins") or {}).get("paths") or [])],
+            "install_dir": str(
+                (svc.config.get("plugins") or {}).get("install_dir") or "./nodes/installed"
+            ),
+        },
+        "models": {key: dict(info) for key, info in svc.models_config.items()},
+        "adapters": svc.registry.list_types(),
+        "config_path": str(resolve_config_path()),
+    }
+
+
+def _is_within_directory(path: Path, root: Path) -> bool:
+    """Return True if ``path`` resolves to a location inside ``root``."""
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _validate_plugin_paths(raw_paths: list) -> list:
+    """Constrain plugin search paths to the workspace root.
+
+    Plugin directories are imported and executed, so accepting arbitrary
+    filesystem paths from the settings UI would let an operator (or a stolen
+    admin key) load code from anywhere on the host. Requiring every path to live
+    inside the workspace keeps installed packs and the bundled ``nodes/`` folder
+    usable while blocking ``/etc``-style escapes.
+    """
+    workspace_root = Path.cwd()
+    validated = []
+    for raw in raw_paths:
+        candidate = Path(str(raw)).expanduser()
+        if not _is_within_directory(candidate, workspace_root):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Plugin path '{raw}' must be inside the workspace directory.",
+            )
+        validated.append(str(raw).strip())
+    return validated
+
+
+@app.get("/v1/settings")
+async def get_settings(user: UserContext = Depends(get_current_user)) -> Dict:
+    """Admin: return current editable configuration without secrets."""
+    _require_admin(user)
+    return _sanitized_settings(_require_service())
+
+
+@app.post("/v1/users")
+async def create_user(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: create an API user; returns the plaintext key exactly once."""
+    _require_admin(user)
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    user_id = str(payload.get("user_id", "") or "").strip()
+    if not user_id:
+        raise HTTPException(status_code=400, detail="user_id is required.")
+    try:
+        api_key = auth_manager.create_user(
+            user_id=user_id,
+            is_admin=bool(payload.get("is_admin", False)),
+            max_concurrent_jobs=max(1, int(payload.get("max_concurrent_jobs", 2))),
+            quota_per_hour=max(1, int(payload.get("quota_per_hour", 200))),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except Exception as error:  # noqa: BLE001 - surface a clean 400 to the UI
+        raise HTTPException(status_code=400, detail=f"Could not create user: {error}") from error
+    try:
+        save_config(auth_manager.config)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"User created but config save failed: {error}") from error
+    return {"user_id": user_id, "api_key": api_key, "created": True}
+
+
+@app.put("/v1/settings")
+async def update_settings(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: persist selected settings. Server/HTTPS changes need a restart."""
+    _require_admin(user)
+    svc = _require_service()
+    original = copy.deepcopy(svc.config)
+
+    def _rollback() -> None:
+        svc.config.clear()
+        svc.config.update(original)
+
+    try:
+        server_update = payload.get("server")
+        if isinstance(server_update, dict):
+            section = svc.config.setdefault("server", {}) or {}
+            for key in ("host", "ssl_certfile", "ssl_keyfile", "ssl_ca_file"):
+                value = server_update.get(key)
+                if isinstance(value, str):
+                    section[key] = value.strip()
+            for key in ("port", "https_port"):
+                if key in server_update:
+                    try:
+                        port = int(server_update[key])
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=400, detail=f"server.{key} must be an integer.")
+                    if not 1 <= port <= 65535:
+                        raise HTTPException(status_code=400, detail=f"server.{key} must be 1-65535.")
+                    section[key] = port
+            if "enable_https" in server_update:
+                section["enable_https"] = bool(server_update["enable_https"])
+            if isinstance(server_update.get("cors_origins"), list):
+                section["cors_origins"] = [
+                    str(origin).strip()
+                    for origin in server_update["cors_origins"]
+                    if str(origin).strip()
+                ]
+
+        llm_update = payload.get("llm")
+        if isinstance(llm_update, dict):
+            section = svc.config.setdefault("llm", {}) or {}
+            for key in ("base_url", "model", "api_key_env", "system_prompt"):
+                value = llm_update.get(key)
+                if isinstance(value, str):
+                    section[key] = value.strip()
+            if "enabled" in llm_update:
+                section["enabled"] = bool(llm_update["enabled"])
+            if "verify_ssl" in llm_update:
+                section["verify_ssl"] = bool(llm_update["verify_ssl"])
+            for key, low, high, cast in (
+                ("timeout_seconds", 1, 3600, int),
+                ("temperature", 0.0, 5.0, float),
+                ("max_tokens", 1, 32768, int),
+            ):
+                if key in llm_update:
+                    try:
+                        value = cast(llm_update[key])
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=400, detail=f"llm.{key} is not valid.")
+                    if not low <= value <= high:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"llm.{key} must be between {low} and {high}.",
+                        )
+                    section[key] = value
+
+        auth_update = payload.get("auth")
+        if isinstance(auth_update, dict):
+            section = svc.config.setdefault("auth", {}) or {}
+            if "enabled" in auth_update:
+                section["enabled"] = bool(auth_update["enabled"])
+            if "allow_anonymous" in auth_update:
+                section["allow_anonymous"] = bool(auth_update["allow_anonymous"])
+            if "anonymous_is_admin" in auth_update:
+                section["anonymous_is_admin"] = bool(auth_update["anonymous_is_admin"])
+            sso_update = auth_update.get("sso")
+            if isinstance(sso_update, dict):
+                sso_section = section.setdefault("sso", {}) or {}
+                if "enabled" in sso_update:
+                    sso_section["enabled"] = bool(sso_update["enabled"])
+                for key in ("provider", "issuer", "client_id", "client_secret_env", "admin_group"):
+                    if isinstance(sso_update.get(key), str):
+                        sso_section[key] = sso_update[key].strip()
+                if isinstance(sso_update.get("scopes"), list):
+                    sso_section["scopes"] = [
+                        str(scope).strip() for scope in sso_update["scopes"] if str(scope).strip()
+                    ]
+
+        runtime_update = payload.get("runtime")
+        if isinstance(runtime_update, dict):
+            key = str(runtime_update.get("default_model", "") or "").strip()
+            if key:
+                if key not in svc.models_config:
+                    raise HTTPException(status_code=400, detail=f"Unknown model '{key}'.")
+                svc.default_model = key
+                svc.config["default_model"] = key
+            if "file_retention_time" in runtime_update:
+                try:
+                    retention = int(runtime_update["file_retention_time"])
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="file_retention_time must be an integer.")
+                if retention < 60:
+                    raise HTTPException(status_code=400, detail="file_retention_time must be >= 60.")
+                svc.file_retention_time = retention
+                svc.config["file_retention_time"] = retention
+            if "cleanup_interval_seconds" in runtime_update:
+                try:
+                    interval = int(runtime_update["cleanup_interval_seconds"])
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="cleanup_interval_seconds must be an integer.")
+                if interval < 30:
+                    raise HTTPException(status_code=400, detail="cleanup_interval_seconds must be >= 30.")
+                svc.cleanup_interval_seconds = interval
+                svc.config["cleanup_interval_seconds"] = interval
+            if isinstance(runtime_update.get("model_cache_dir"), str):
+                raw_cache = runtime_update["model_cache_dir"].strip()
+                if not raw_cache:
+                    raise HTTPException(status_code=400, detail="model_cache_dir must not be empty.")
+                try:
+                    svc.set_model_cache_dir(raw_cache)
+                except Exception as error:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Could not set model_cache_dir '{raw_cache}': {error}",
+                    ) from error
+            if isinstance(runtime_update.get("output_folder"), str):
+                raw_output = runtime_update["output_folder"].strip()
+                if not raw_output:
+                    raise HTTPException(status_code=400, detail="output_folder must not be empty.")
+                try:
+                    svc.set_output_folder(raw_output)
+                except Exception as error:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Could not set output_folder '{raw_output}': {error}",
+                    ) from error
+
+        for key in ("execution", "generation"):
+            if isinstance(payload.get(key), dict):
+                svc.config[key] = copy.deepcopy(payload[key])
+
+        plugins_update = payload.get("plugins")
+        if isinstance(plugins_update, dict):
+            section = svc.config.setdefault("plugins", {}) or {}
+            if "enabled" in plugins_update:
+                section["enabled"] = bool(plugins_update["enabled"])
+            if isinstance(plugins_update.get("install_dir"), str) and plugins_update["install_dir"].strip():
+                new_install_dir = plugins_update["install_dir"].strip()
+                if not _is_within_directory(Path(new_install_dir).expanduser(), Path.cwd()):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Plugin install_dir must be inside the workspace directory.",
+                    )
+                section["install_dir"] = new_install_dir
+            if isinstance(plugins_update.get("paths"), list):
+                cleaned_paths = [
+                    str(path).strip() for path in plugins_update["paths"] if str(path).strip()
+                ]
+                section["paths"] = _validate_plugin_paths(cleaned_paths)
+
+        try:
+            save_config(svc.config)
+
+        except Exception as error:
+            _rollback()
+            raise HTTPException(status_code=500, detail=f"Could not save settings: {error}") from error
+
+        if auth_manager is not None:
+            try:
+                auth_manager.reload(svc.config)
+            except Exception:
+                logger.warning("Auth reload failed after settings update", exc_info=True)
+
+        if "plugins" in payload and (svc.config.get("plugins") or {}).get("enabled"):
+            try:
+                errors = get_node_registry().reload_plugins(
+                    (svc.config.get("plugins") or {}).get("paths", ["./nodes"])
+                )
+                if errors:
+                    logger.warning(f"Plugin reload issues after settings update: {errors}")
+            except Exception:
+                logger.warning("Plugin reload failed after settings update", exc_info=True)
+
+        return _sanitized_settings(svc)
+
+    except HTTPException:
+        _rollback()
+        raise
+    except Exception as error:
+        _rollback()
+        logger.error(f"Settings update failed: {error}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Settings update failed: {error}") from error
 
 
 # ---------------------------------------------------------------------------
@@ -752,7 +1195,7 @@ async def list_my_jobs(user: UserContext = Depends(get_current_user)):
             "owner": job.owner,
             "progress": job.progress,
             "created_at": job.created_at,
-            "image_urls": job.image_urls or [],
+            "image_urls": _sign_image_urls(svc, job.image_urls),
         })
     result.sort(key=lambda x: x["created_at"], reverse=True)
     return {"jobs": result, "count": len(result)}
@@ -760,13 +1203,13 @@ async def list_my_jobs(user: UserContext = Depends(get_current_user)):
 
 @app.get("/status/{job_id}", response_model=JobStatus)
 async def get_job_status(job_id: str, user: UserContext = Depends(get_current_user)):
-    """Retrieve the current status of a job."""
+    """Retrieve the current status of a job with freshly signed artifact URLs."""
     svc = _require_service()
     job = svc.jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
     _check_job_access(user, job)
-    return job
+    return _sign_job_artifacts(svc, job)
 
 
 @app.post("/submit", response_model=JobSubmissionResponse)
@@ -850,7 +1293,10 @@ async def upload_mask(
 
     mask_id = str(uuid.uuid4())
     svc.save_mask(mask, mask_id)
-    return {"mask_id": mask_id, "url": f"/uploads/mask_{mask_id}"}
+    return {
+        "mask_id": mask_id,
+        "url": sign_url(svc.config, f"/uploads/mask_{mask_id}"),
+    }
 
 
 @app.get("/v1/nodes")
@@ -881,6 +1327,832 @@ async def reload_workflow_nodes(user: UserContext = Depends(get_current_user)) -
         raise HTTPException(status_code=400, detail="Enable plugins.enabled before reloading plugins.")
     errors = get_node_registry().reload_plugins(plugin_config.get("paths", ["./nodes"]))
     return {"nodes": node_specs(), "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Model configuration administration (used by the /settings UI)
+# ---------------------------------------------------------------------------
+
+def _validate_model_key(model_key: str) -> str:
+    if not 1 <= len(model_key) <= 64 or not re.match(r"^[A-Za-z0-9_.-]+$", model_key):
+        raise HTTPException(
+            status_code=400,
+            detail="Model key must be 1-64 letters, digits, underscores, dots, or hyphens.",
+        )
+    return model_key
+
+
+@app.get("/v1/model-configs")
+async def list_model_configs(user: UserContext = Depends(get_current_user)) -> Dict:
+    """Admin: return raw model configuration entries plus available adapter types."""
+    _require_admin(user)
+    svc = _require_service()
+    return {
+        "models": {key: dict(info) for key, info in svc.models_config.items()},
+        "adapters": svc.registry.list_types(),
+        "default_model": svc.default_model,
+    }
+
+
+@app.put("/v1/model-configs/{model_key}")
+async def upsert_model_config(
+    model_key: str,
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: create or replace one model configuration entry."""
+    _require_admin(user)
+    svc = _require_service()
+    _validate_model_key(model_key)
+
+    name = str(payload.get("name", "")).strip()
+    model_type = str(payload.get("type", "")).strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Model 'name' (repository or path) is required.")
+    if not model_type:
+        raise HTTPException(status_code=400, detail="Model 'type' is required.")
+    if svc.registry.try_get(model_type) is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown adapter type '{model_type}'. "
+                f"Available: {', '.join(svc.registry.list_types())}"
+            ),
+        )
+
+    config: Dict[str, Any] = {
+        str(key): value for key, value in payload.items() if key not in ("name", "type")
+    }
+    config["name"] = name
+    config["type"] = model_type
+
+    if config.get("custom_pipeline"):
+        raise HTTPException(
+            status_code=400,
+            detail="custom_pipeline is not allowed through the settings UI.",
+        )
+
+    if model_type == "openai_image":
+        base_url = str(config.get("base_url", "") or "").strip()
+        if base_url:
+            parsed = urlparse(base_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise HTTPException(
+                    status_code=400,
+                    detail="base_url must be an absolute HTTP or HTTPS URL.",
+                )
+        api_key_env = str(config.get("api_key_env", "") or "").strip()
+        if api_key_env and (
+            not api_key_env.replace("_", "").isalnum() or api_key_env[0].isdigit()
+        ):
+            raise HTTPException(
+                status_code=400, detail="api_key_env is not a valid environment variable name."
+            )
+
+    previous = svc.models_config.get(model_key)
+    svc.models_config[model_key] = config
+    svc.config.setdefault("models", {})[model_key] = config
+    try:
+        save_config(svc.config)
+    except Exception as error:
+        if previous is None:
+            svc.models_config.pop(model_key, None)
+            svc.config.get("models", {}).pop(model_key, None)
+        else:
+            svc.models_config[model_key] = previous
+            svc.config["models"][model_key] = previous
+        raise HTTPException(
+            status_code=500, detail=f"Could not save configuration: {error}"
+        ) from error
+
+    if previous != config and model_key in svc.pipelines:
+        svc.unload_model(model_key)
+    return {"key": model_key, **config}
+
+
+@app.delete("/v1/model-configs/{model_key}")
+async def delete_model_config(
+    model_key: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: remove a model configuration and unload any stale pipeline."""
+    _require_admin(user)
+    svc = _require_service()
+    _validate_model_key(model_key)
+    if model_key not in svc.models_config:
+        raise HTTPException(status_code=404, detail=f"Model '{model_key}' is not configured.")
+
+    previous = svc.models_config.pop(model_key)
+    had_default = svc.default_model == model_key
+    new_default: Optional[str] = svc.default_model
+    if had_default:
+        new_default = next(iter(svc.models_config), None)
+        svc.default_model = new_default
+        if new_default:
+            svc.config["default_model"] = new_default
+        else:
+            svc.config.pop("default_model", None)
+    svc.config.get("models", {}).pop(model_key, None)
+    try:
+        save_config(svc.config)
+    except Exception as error:
+        svc.models_config[model_key] = previous
+        svc.config.setdefault("models", {})[model_key] = previous
+        raise HTTPException(
+            status_code=500, detail=f"Could not save configuration: {error}"
+        ) from error
+    svc.unload_model(model_key)
+    return {"status": "deleted", "key": model_key, "default_model": svc.default_model}
+
+
+@app.post("/v1/model-configs/{model_key}/download")
+async def download_model_config(
+    model_key: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: enqueue a background download for a configured model."""
+    _require_admin(user)
+    svc = _require_service()
+    if model_key not in svc.models_config:
+        raise HTTPException(status_code=404, detail=f"Model '{model_key}' is not configured.")
+    job = svc.start_download([model_key])
+    return {"download_job": job}
+
+
+# ---------------------------------------------------------------------------
+# Node pack installation from git repositories
+# ---------------------------------------------------------------------------
+
+def _resolve_install_dir(svc: ImageGenService) -> Path:
+    plugins_cfg = svc.config.get("plugins") or {}
+    install_dir = Path(plugins_cfg.get("install_dir") or "./nodes/installed").expanduser()
+    return install_dir.resolve()
+
+
+_DEFAULT_GIT_HOSTS = ("github.com", "gitlab.com", "bitbucket.org", "codeberg.org")
+
+def _allowed_git_hosts(svc: ImageGenService) -> tuple[str, ...]:
+    """Resolve the repository hosts node packs may be cloned from.
+
+    ``git clone`` executes code at install time, so the admin-gated install
+    endpoint is hardened by only accepting repositories on an allowlist of
+    well-known forges. Operators can extend the list via
+    ``plugins.allowed_git_hosts`` when they run a private mirror.
+    """
+    plugins_cfg = svc.config.get("plugins") or {}
+    hosts = plugins_cfg.get("allowed_git_hosts")
+    if isinstance(hosts, list) and hosts:
+        cleaned = tuple(str(host).strip().lower() for host in hosts if str(host).strip())
+        if cleaned:
+            return cleaned
+    return _DEFAULT_GIT_HOSTS
+
+def _validate_pack_name(name: str) -> str:
+    if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", name):
+        raise HTTPException(
+            status_code=400,
+            detail="Pack name must be 1-64 letters, digits, underscores, dots, or hyphens.",
+        )
+    return name
+
+
+@app.get("/v1/nodes/packs")
+async def list_node_packs(user: UserContext = Depends(get_current_user)) -> Dict:
+    """Admin: enumerate installed node pack directories."""
+    _require_admin(user)
+    svc = _require_service()
+    plugins_cfg = svc.config.get("plugins") or {}
+    install_dir = _resolve_install_dir(svc)
+    configured_paths = {str(Path(path).expanduser().resolve()) for path in (plugins_cfg.get("paths") or [])}
+
+    packs = []
+    if install_dir.is_dir():
+        for entry in sorted(install_dir.iterdir(), key=lambda item: item.name.lower()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            packs.append({
+                "name": entry.name,
+                "path": str(entry),
+                "in_paths": str(entry) in configured_paths,
+            })
+    return {"packs": packs, "install_dir": str(install_dir)}
+
+
+@app.post("/v1/nodes/install")
+async def install_node_pack(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: shallow-clone a trusted Python node pack from an https git repository."""
+    _require_admin(user)
+    svc = _require_service()
+
+    url = str(payload.get("url", "")).strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Repository URL is required.")
+    if not url.startswith("https://"):
+        raise HTTPException(
+            status_code=400, detail="Only https:// repository URLs are supported."
+        )
+
+    repository_host = (urlparse(url).hostname or "").lower()
+    allowed_hosts = _allowed_git_hosts(svc)
+    if repository_host not in allowed_hosts:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Repository host '{repository_host or url}' is not allowed. "
+                f"Allowed hosts: {', '.join(allowed_hosts)}. "
+                "Extend via plugins.allowed_git_hosts in settings."
+            ),
+        )
+
+    raw_name = str(payload.get("name", "")).strip()
+    if not raw_name:
+        raw_name = url.rstrip("/").rsplit("/", 1)[-1]
+        if raw_name.endswith(".git"):
+            raw_name = raw_name[:-4]
+    name = _validate_pack_name(raw_name)
+
+    install_dir = _resolve_install_dir(svc)
+    install_dir.mkdir(parents=True, exist_ok=True)
+    target = install_dir / name
+    if target.exists():
+        raise HTTPException(
+            status_code=409,
+            detail=f"A pack directory already exists at {target}. Choose another name or uninstall first.",
+        )
+
+    def _clone() -> None:
+        result = subprocess.run(
+            ["git", "clone", "--depth", "1", url, str(target)],
+            capture_output=True, timeout=300, text=True,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "git clone failed").strip()
+            raise RuntimeError(detail[:800])
+
+    try:
+        await asyncio.to_thread(_clone)
+    except FileNotFoundError as error:
+        raise HTTPException(
+            status_code=500,
+            detail="git is not available on the server; install git to use node-pack installation.",
+        ) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=400, detail=f"Clone failed: {error}") from error
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"Install failed: {error}") from error
+
+    plugins_cfg = svc.config.setdefault("plugins", {})
+    paths = plugins_cfg.setdefault("paths", ["./nodes"])
+    target_str = str(target)
+    if target_str not in paths:
+        paths.append(target_str)
+    try:
+        save_config(svc.config)
+    except Exception as error:
+        logger.warning(f"Node pack installed but paths could not be persisted: {error}")
+
+    errors: list = []
+    if plugins_cfg.get("enabled"):
+        errors = get_node_registry().reload_plugins(paths)
+
+    return {
+        "installed_path": target_str,
+        "name": name,
+        "errors": errors,
+        "nodes": node_specs() if plugins_cfg.get("enabled") else [],
+    }
+
+
+@app.delete("/v1/nodes/install/{name}")
+async def uninstall_node_pack(
+    name: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: remove an installed node pack directory and detach its path."""
+    _require_admin(user)
+    svc = _require_service()
+    _validate_pack_name(name)
+
+    install_dir = _resolve_install_dir(svc)
+    target = install_dir / name
+    if not target.is_dir():
+        raise HTTPException(status_code=404, detail=f"No installed pack named '{name}'.")
+
+    try:
+        shutil.rmtree(target)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not remove pack: {error}"
+        ) from error
+
+    plugins_cfg = svc.config.setdefault("plugins", {})
+    paths = plugins_cfg.setdefault("paths", ["./nodes"])
+    target_str = str(target)
+    if target_str in paths:
+        paths.remove(target_str)
+        try:
+            save_config(svc.config)
+        except Exception as error:
+            logger.warning(f"Pack removed but paths could not be persisted: {error}")
+
+    errors: list = []
+    if plugins_cfg.get("enabled"):
+        errors = get_node_registry().reload_plugins(paths)
+
+    return {"status": "removed", "name": name, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Sub-workflow storage: save a workflow, expose it as a reusable node, and
+# optionally make it callable from the Studio editor's generation panel.
+# ---------------------------------------------------------------------------
+
+_SUBWORKFLOW_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VALID_PORT_KINDS = {"text", "model", "image", "params", "number", "boolean", "json", "any"}
+_EDITOR_INPUT_ALIASES = (
+    "prompt", "negative_prompt", "init_image_id", "mask_image_id", "seed",
+    "width", "height", "num_inference_steps", "guidance_scale",
+    "strength", "sampler", "num_images_per_prompt",
+)
+
+
+def _subworkflow_dir() -> Path:
+    svc = _require_service()
+    configured = (svc.config.get("subworkflows") or {}).get("dir")
+    if configured:
+        return Path(str(configured)).expanduser().resolve()
+    return (Path.cwd() / "workflows").resolve()
+
+
+def _sanitize_subworkflow_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="Sub-workflow id must be a string.")
+    value = value.strip()
+    if not _SUBWORKFLOW_ID_PATTERN.match(value):
+        raise HTTPException(
+            status_code=400,
+            detail="Sub-workflow id must be 1-64 characters using A-Z, a-z, 0-9, '_' or '-'.",
+        )
+    return value
+
+
+def _subworkflow_path(sub_id: str) -> Path:
+    return _subworkflow_dir() / f"{sub_id}.json"
+
+
+def _subworkflow_node_type(sub_id: str) -> str:
+    base = re.sub(r"[^a-z0-9_]", "_", sub_id.lower())
+    name = f"subworkflow_{base}"[:64]
+    if not re.match(r"^[a-z][a-z0-9_]{1,63}$", name):
+        raise ValueError(f"Sub-workflow id '{sub_id}' does not produce a valid node type.")
+    return name
+
+
+def _iter_subworkflows() -> list:
+    directory = _subworkflow_dir()
+    if not directory.is_dir():
+        return []
+    result = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                data = json.load(stream)
+        except Exception:
+            logger.warning(f"Could not parse sub-workflow file {path}", exc_info=True)
+            continue
+        if isinstance(data, dict) and data.get("id"):
+            result.append(data)
+    return result
+
+
+def _write_subworkflow(data: Dict[str, Any]) -> None:
+    directory = _subworkflow_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = _subworkflow_path(data["id"])
+    temporary = path.with_suffix(".json.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2)
+    temporary.replace(path)
+
+
+def _register_subworkflow_node(data: Dict[str, Any]) -> None:
+    """Turn a saved sub-workflow record into a live registry node."""
+    from .nodes.base import NodePort, NodeSpec
+    from .nodes.registry import get_node_registry
+    from .nodes.subworkflow import SubWorkflowNode
+
+    sub_id = _sanitize_subworkflow_id(data.get("id", ""))
+    type_name = _subworkflow_node_type(sub_id)
+
+    inputs = []
+    for mapping in data.get("inputs") or []:
+        slot = mapping.get("slot") or ""
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_]{0,63}$", str(slot)):
+            continue
+        kind = mapping.get("kind", "text")
+        if kind not in _VALID_PORT_KINDS:
+            kind = "text"
+        try:
+            inputs.append(NodePort(
+                slot=slot,
+                label=str(mapping.get("label") or slot),
+                kind=kind,
+                required=bool(mapping.get("required", False)),
+            ))
+        except Exception:
+            logger.warning(
+                f"Skipping invalid input port on sub-workflow '{sub_id}': {mapping!r}"
+            )
+
+    outputs = []
+    for mapping in data.get("outputs") or []:
+        slot = mapping.get("slot") or ""
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_]{0,63}$", str(slot)):
+            continue
+        kind = mapping.get("kind", "text")
+        if kind not in _VALID_PORT_KINDS:
+            kind = "text"
+        try:
+            outputs.append(NodePort(
+                slot=slot,
+                label=str(mapping.get("label") or slot),
+                kind=kind,
+            ))
+        except Exception:
+            logger.warning(
+                f"Skipping invalid output port on sub-workflow '{sub_id}': {mapping!r}"
+            )
+
+    spec = NodeSpec(
+        type=type_name,
+        title=str(data.get("name") or sub_id),
+        category="Sub-workflows",
+        icon="📦",
+        color="#0ea5e9",
+        description=str(data.get("description") or "Composite workflow node."),
+        inputs=inputs,
+        outputs=outputs,
+        fields=[],
+        origin="subworkflow",
+    )
+    handler = SubWorkflowNode(spec, data, origin="subworkflow")
+    get_node_registry().register_instance(handler, origin="subworkflow")
+
+
+def _reload_subworkflow_nodes() -> int:
+    """Register every saved sub-workflow as a node, replacing prior registrations."""
+    from .nodes.registry import get_node_registry
+
+    registry = get_node_registry()
+    registry.unregister_by_origin("subworkflow")
+    count = 0
+    for data in _iter_subworkflows():
+        try:
+            _register_subworkflow_node(data)
+            count += 1
+        except Exception as error:
+            logger.warning(f"Could not register sub-workflow '{data.get('id')}': {error}")
+    return count
+
+
+def _normalize_subworkflow(sub_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and normalize an incoming sub-workflow payload."""
+    definition = payload.get("definition")
+    if not isinstance(definition, dict) or not isinstance(definition.get("nodes"), list):
+        raise HTTPException(
+            status_code=400,
+            detail="Sub-workflow 'definition' must be an object with a 'nodes' array.",
+        )
+    if not definition["nodes"]:
+        raise HTTPException(status_code=400, detail="Sub-workflow definition has no nodes.")
+    try:
+        workflow = WorkflowDefinition(**definition)
+    except Exception as error:
+        raise HTTPException(
+            status_code=400, detail=f"Workflow definition is invalid: {error}"
+        ) from error
+
+    node_ids = {node.id for node in workflow.nodes}
+    inputs_raw = payload.get("inputs") or []
+    outputs_raw = payload.get("outputs") or []
+    if not isinstance(inputs_raw, list) or not isinstance(outputs_raw, list):
+        raise HTTPException(status_code=400, detail="'inputs' and 'outputs' must be arrays.")
+
+    validated_inputs = []
+    for index, mapping in enumerate(inputs_raw):
+        if not isinstance(mapping, dict):
+            raise HTTPException(status_code=400, detail=f"inputs[{index}] must be an object.")
+        node_id = mapping.get("node_id")
+        if node_id not in node_ids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"inputs[{index}] references unknown node '{node_id}'.",
+            )
+        slot = mapping.get("slot") or mapping.get("field")
+        if not isinstance(slot, str) or not re.match(r"^[A-Za-z][A-Za-z0-9_]{0,63}$", slot):
+            raise HTTPException(
+                status_code=400,
+                detail=f"inputs[{index}] slot '{slot}' is invalid.",
+            )
+        kind = mapping.get("kind", "text")
+        if kind not in _VALID_PORT_KINDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"inputs[{index}] kind '{kind}' is not supported.",
+            )
+        alias = mapping.get("map_editor_input")
+        if alias is not None and alias not in _EDITOR_INPUT_ALIASES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"inputs[{index}] map_editor_input '{alias}' is not a known editor input.",
+            )
+        validated_inputs.append({
+            "slot": slot,
+            "label": str(mapping.get("label") or slot),
+            "kind": kind,
+            "node_id": node_id,
+            "field": str(mapping.get("field") or "text"),
+            "required": bool(mapping.get("required", False)),
+            "default": mapping.get("default"),
+            "map_editor_input": alias,
+        })
+
+    validated_outputs = []
+    for index, mapping in enumerate(outputs_raw):
+        if not isinstance(mapping, dict):
+            raise HTTPException(status_code=400, detail=f"outputs[{index}] must be an object.")
+        node_id = mapping.get("node_id")
+        if node_id not in node_ids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"outputs[{index}] references unknown node '{node_id}'.",
+            )
+        slot = mapping.get("slot") or mapping.get("port")
+        if not isinstance(slot, str) or not re.match(r"^[A-Za-z][A-Za-z0-9_]{0,63}$", slot):
+            raise HTTPException(
+                status_code=400,
+                detail=f"outputs[{index}] slot '{slot}' is invalid.",
+            )
+        kind = mapping.get("kind", "text")
+        if kind not in _VALID_PORT_KINDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"outputs[{index}] kind '{kind}' is not supported.",
+            )
+        validated_outputs.append({
+            "slot": slot,
+            "label": str(mapping.get("label") or slot),
+            "kind": kind,
+            "node_id": node_id,
+            "port": str(mapping.get("port") or "result"),
+        })
+
+    editor_cfg = payload.get("editor") or {}
+    if not isinstance(editor_cfg, dict):
+        editor_cfg = {}
+
+    editor_enabled = bool(editor_cfg.get("enabled", False))
+    if editor_enabled:
+        terminal_types = {"output", "text_output", "image_preview"}
+        if not any(node.type in terminal_types for node in workflow.nodes):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Editor-callable sub-workflows must contain at least one of: "
+                    "Output, Text Output, or Image Preview node."
+                ),
+            )
+
+    return {
+        "id": sub_id,
+        "name": str(payload.get("name") or sub_id).strip()[:64] or sub_id,
+        "description": str(payload.get("description") or "").strip()[:512],
+        "definition": definition,
+        "inputs": validated_inputs,
+        "outputs": validated_outputs,
+        "editor": {
+            "enabled": bool(editor_cfg.get("enabled", False)),
+            "prompt_slot": str(editor_cfg.get("prompt_slot") or ""),
+            "image_slot": str(editor_cfg.get("image_slot") or ""),
+        },
+        "updated_at": time.time(),
+        "created_at": payload.get("created_at") or time.time(),
+    }
+
+
+def _apply_subworkflow_inputs(
+    workflow: WorkflowDefinition,
+    mappings: list,
+    payload: Dict[str, Any],
+) -> None:
+    """Override node param fields from an incoming payload using the mapping."""
+    for node in workflow.nodes:
+        for mapping in mappings:
+            if mapping.get("node_id") != node.id:
+                continue
+            slot = mapping.get("slot")
+            field_key = mapping.get("field", "text")
+            value = None
+            alias = mapping.get("map_editor_input")
+            if alias and payload.get(alias) is not None:
+                value = payload[alias]
+            elif slot in payload and payload.get(slot) is not None:
+                value = payload[slot]
+            elif mapping.get("default") is not None:
+                value = mapping["default"]
+            if value is None:
+                continue
+            node.params[field_key] = value
+
+
+@app.get("/v1/subworkflows")
+async def list_subworkflows() -> Dict:
+    """List saved sub-workflows (definitions omitted to keep responses small)."""
+    directory = _subworkflow_dir()
+    entries = [
+        {key: value for key, value in data.items() if key != "definition"}
+        for data in _iter_subworkflows()
+    ]
+    return {"subworkflows": entries, "directory": str(directory)}
+
+
+@app.get("/v1/subworkflows/{sub_id}")
+async def get_subworkflow(
+    sub_id: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: fetch a single saved sub-workflow including its full definition.
+
+    Definitions may embed per-node secrets (for example an API key env name), so
+    the raw JSON is restricted to administrators. The editor only needs the
+    ``/v1/subworkflows`` list endpoint, which omits the definition.
+    """
+    _require_admin(user)
+    sub_id = _sanitize_subworkflow_id(sub_id)
+    path = _subworkflow_path(sub_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Sub-workflow '{sub_id}' not found.")
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            return json.load(stream)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not read sub-workflow: {error}"
+        ) from error
+
+
+@app.post("/v1/subworkflows")
+async def create_subworkflow(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: save a new sub-workflow and register it as a workflow node."""
+    _require_admin(user)
+    _require_service()
+    raw_id = payload.get("id") or uuid.uuid4().hex[:12]
+    sub_id = _sanitize_subworkflow_id(raw_id)
+    if _subworkflow_path(sub_id).exists():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Sub-workflow '{sub_id}' already exists. Use PUT to update it.",
+        )
+    data = _normalize_subworkflow(sub_id, payload)
+    try:
+        _write_subworkflow(data)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save sub-workflow: {error}"
+        ) from error
+    try:
+        _register_subworkflow_node(data)
+    except Exception as error:
+        logger.warning(f"Sub-workflow saved but node registration failed: {error}")
+    return data
+
+
+@app.put("/v1/subworkflows/{sub_id}")
+async def update_subworkflow(
+    sub_id: str,
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: replace an existing sub-workflow and re-register its node."""
+    _require_admin(user)
+    _require_service()
+    sub_id = _sanitize_subworkflow_id(sub_id)
+    path = _subworkflow_path(sub_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Sub-workflow '{sub_id}' not found.")
+    previous: Optional[Dict[str, Any]] = None
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            previous = json.load(stream)
+    except Exception:
+        previous = None
+    data = _normalize_subworkflow(sub_id, payload)
+    if previous and previous.get("created_at"):
+        data["created_at"] = previous["created_at"]
+    try:
+        _write_subworkflow(data)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save sub-workflow: {error}"
+        ) from error
+    try:
+        _register_subworkflow_node(data)
+    except Exception as error:
+        logger.warning(f"Sub-workflow updated but node registration failed: {error}")
+    return data
+
+
+@app.delete("/v1/subworkflows/{sub_id}")
+async def delete_subworkflow(
+    sub_id: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: remove a sub-workflow and unregister its node."""
+    _require_admin(user)
+    _require_service()
+    sub_id = _sanitize_subworkflow_id(sub_id)
+    path = _subworkflow_path(sub_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"Sub-workflow '{sub_id}' not found.")
+    try:
+        path.unlink()
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not delete sub-workflow: {error}"
+        ) from error
+    _reload_subworkflow_nodes()
+    return {"status": "deleted", "id": sub_id}
+
+
+@app.post("/v1/subworkflows/{sub_id}/run", response_model=JobSubmissionResponse)
+async def run_subworkflow(
+    sub_id: str,
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> JobSubmissionResponse:
+    """Execute an editor-enabled sub-workflow and return a standard job id.
+
+    The Studio editor calls this to run a saved workflow (with its own prompt,
+    image, and generation params) exactly like a regular generation. Payload
+    keys are matched to declared input slots either by name or by the mapping's
+    ``map_editor_input`` alias.
+    """
+    svc = _require_service()
+    sub_id = _sanitize_subworkflow_id(sub_id)
+    path = _subworkflow_path(sub_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Sub-workflow '{sub_id}' not found.")
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not read sub-workflow: {error}"
+        ) from error
+
+    if not (data.get("editor") or {}).get("enabled"):
+        raise HTTPException(
+            status_code=400,
+            detail="This sub-workflow is not marked editor-callable.",
+        )
+
+    try:
+        workflow = WorkflowDefinition(**(data.get("definition") or {}))
+    except Exception as error:
+        raise HTTPException(
+            status_code=400, detail=f"Sub-workflow definition is invalid: {error}"
+        ) from error
+
+    _apply_subworkflow_inputs(workflow, data.get("inputs") or [], payload or {})
+
+    try:
+        validate_workflow(workflow)
+    except WorkflowValidationError as error:
+        raise HTTPException(status_code=400, detail=f"Sub-workflow invalid: {error}") from error
+
+    if auth_manager is not None and auth_manager.enabled:
+        auth_manager.enforce_quota(user.user_id)
+    job_id = str(uuid.uuid4())
+    created_at = time.time()
+    owner_id = user.user_id if (auth_manager is not None and auth_manager.enabled) else None
+    svc.jobs.add(JobStatus(
+        job_id=job_id,
+        status="pending",
+        created_at=created_at,
+        expires_at=created_at + svc.file_retention_time,
+        request_details=redact_workflow(workflow),
+        owner=owner_id,
+    ))
+    if not svc.submit_workflow(job_id, workflow, owner=owner_id):
+        svc.jobs.delete(job_id)
+        raise HTTPException(status_code=429, detail="Per-user concurrent job limit reached.")
+    return JobSubmissionResponse(job_id=job_id)
 
 
 @app.post("/v1/workflows/submit", response_model=JobSubmissionResponse)
@@ -916,11 +2188,39 @@ async def submit_workflow(
 # ---------------------------------------------------------------------------
 
 @app.websocket("/ws/{job_id}")
-async def websocket_endpoint(websocket: WebSocket, job_id: str):
-    """Real-time job progress stream. Clients may send "cancel" to abort."""
+async def websocket_endpoint(
+    websocket: WebSocket,
+    job_id: str,
+    api_key: Optional[str] = None,
+):
+    """Real-time job progress stream. Clients may send "cancel" to abort.
+
+    The stream is gated by the same ownership rule as every other job
+    endpoint: when auth is enabled, the caller must be able to access the
+    job's owner. Browsers cannot set custom headers on WebSocket upgrades,
+    so the API key is accepted via the ``api_key`` query parameter (an
+    ``Authorization: Bearer`` header is also honored for non-browser clients).
+    """
     if service is None:
         await websocket.close(code=1011, reason="Service not initialized")
         return
+
+    job = service.jobs.get(job_id)
+    if job is None:
+        await websocket.close(code=1008, reason="Job not found")
+        return
+
+    if auth_manager is not None:
+        token = _extract_api_token(api_key, websocket.headers.get("authorization"))
+        try:
+            user = auth_manager.resolve(token)
+        except Exception:
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
+        if not auth_manager.can_access(user, job.owner):
+            await websocket.close(code=1008, reason="Forbidden")
+            return
+
     await service.ws_manager.connect(job_id, websocket)
     try:
         while True:
@@ -958,13 +2258,28 @@ async def upload_image(
 
     image_id = str(uuid.uuid4())
     svc.save_upload(img, image_id)
-    return {"image_id": image_id, "url": f"/uploads/{image_id}"}
+    return {
+        "image_id": image_id,
+        "url": sign_url(svc.config, f"/uploads/{image_id}"),
+    }
 
 
 @app.get("/uploads/{image_id}")
-async def serve_uploaded_image(image_id: str):
-    """Serve an uploaded image (public, keyed by unguessable UUID)."""
+async def serve_uploaded_image(
+    image_id: str,
+    sig: Optional[str] = None,
+    exp: Optional[str] = None,
+):
+    """Serve an uploaded image.
+
+    When auth is enabled this route requires a valid HMAC signature produced by
+    ``POST /upload`` / ``POST /upload_mask``; without one the caller is rejected
+    even if they know the UUID. When auth is disabled the check is a no-op and
+    the historical "public + unguessable UUID" model applies.
+    """
     svc = _require_service()
+    if not verify_signed_url(svc.config, f"/uploads/{image_id}", sig, exp):
+        raise HTTPException(status_code=403, detail="Invalid or expired artifact URL.")
     # Mask IDs are prefixed at storage time; the route accepts both plain image
     # IDs (init images) and ``mask_`` IDs (masks) so the frontend only needs one
     # URL pattern.
@@ -978,9 +2293,20 @@ async def serve_uploaded_image(image_id: str):
 
 
 @app.get("/download/{job_id}/{image_index}")
-async def download_image(job_id: str, image_index: int):
-    """Download a generated image (public URL; job_id is unguessable)."""
+async def download_image(
+    job_id: str,
+    image_index: int,
+    sig: Optional[str] = None,
+    exp: Optional[str] = None,
+):
+    """Download a generated image.
+
+    When auth is enabled this route requires a valid HMAC signature produced by
+    ``GET /status/{job_id}`` / ``GET /v1/jobs`` / the WebSocket progress stream.
+    """
     svc = _require_service()
+    if not verify_signed_url(svc.config, f"/download/{job_id}/{image_index}", sig, exp):
+        raise HTTPException(status_code=403, detail="Invalid or expired artifact URL.")
     job = svc.jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
@@ -1016,19 +2342,36 @@ if static_dir.exists():
         async def _handler():
             try:
                 with open(filepath, "r", encoding="utf-8") as f:
-                    return HTMLResponse(content=f.read(), status_code=200)
+                    content = f.read()
+                # Studio HTML is the entrypoint for every UI route; caching it
+                # silently serves stale JS/CSS wiring after a deploy. Force
+                # revalidation on every load so class names and script URLs
+                # stay in sync with what is actually on disk.
+                return HTMLResponse(
+                    content=content,
+                    status_code=200,
+                    headers={
+                        "Cache-Control": "no-cache, no-store, must-revalidate",
+                        "Pragma": "no-cache",
+                        "Expires": "0",
+                    },
+                )
             except Exception as e:
                 logger.error(f"Failed to serve {filename}: {e}")
                 raise HTTPException(status_code=500, detail=f"Could not load {title}.")
         return _handler
 
-    _webui_handler = _serve_html("webui.html", "Web UI")
+    _webui_handler = _serve_html("editor.html", "OpenImageGen Studio")
     if _webui_handler is not None:
         app.get("/webui", response_class=HTMLResponse)(_webui_handler)
 
     _workflow_handler = _serve_html("workflow.html", "Workflow editor")
     if _workflow_handler is not None:
         app.get("/workflow", response_class=HTMLResponse)(_workflow_handler)
+
+    _settings_handler = _serve_html("settings.html", "Settings")
+    if _settings_handler is not None:
+        app.get("/settings", response_class=HTMLResponse)(_settings_handler)
 
 # Serve the generated Sphinx site separately from FastAPI's interactive /docs.
 # OPENIMAGEGEN_DOCS_DIR supports installed deployments where documentation is

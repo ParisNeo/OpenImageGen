@@ -1,0 +1,1414 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenImageGen — Settings</title>
+<style>
+  :root {
+    --bg: #0b1015;
+    --panel: #121a22;
+    --panel-2: #182229;
+    --panel-3: #202c35;
+    --border: #1f2b34;
+    --border-2: #2a3b47;
+    --text: #e6edf2;
+    --text-secondary: #9aacb9;
+    --text-tertiary: #6b7c89;
+    --accent: #2fd0a4;
+    --accent-2: #219e7d;
+    --danger: #f26b6b;
+    --warn: #f5b74c;
+    --radius: 8px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 14px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header {
+    display: flex; align-items: center; gap: 16px;
+    padding: 14px 22px; border-bottom: 1px solid var(--border);
+    background: var(--panel); position: sticky; top: 0; z-index: 5;
+  }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: .3px; }
+  header .sub { color: var(--text-tertiary); font-size: 12px; }
+  header .spacer { flex: 1; }
+  header .pill { padding: 4px 10px; border-radius: 999px; font-size: 11px; background: var(--panel-3); color: var(--text-secondary); }
+  header .pill.ok { color: var(--accent); }
+  header .pill.err { color: var(--danger); }
+
+  /* Two-pane layout: sticky left navigation + scrolling content. */
+  .layout { display: flex; align-items: flex-start; }
+  .sidebar {
+    position: sticky; top: 57px; flex: 0 0 224px; width: 224px;
+    height: calc(100vh - 57px); overflow-y: auto;
+    padding: 16px 10px 40px; border-right: 1px solid var(--border); background: var(--panel);
+  }
+  .sidebar .group {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px;
+    color: var(--text-tertiary); padding: 8px 12px 6px;
+  }
+  .sidebar nav { display: flex; flex-direction: column; gap: 2px; }
+  .sidebar nav a {
+    display: flex; align-items: center; gap: 9px; padding: 9px 12px;
+    border-radius: 6px; color: var(--text-secondary); font-size: 13px;
+  }
+  .sidebar nav a:hover { background: var(--panel-2); color: var(--text); text-decoration: none; }
+  .sidebar nav a.active { background: var(--panel-3); color: var(--accent); }
+  .sidebar nav a .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .55; flex: 0 0 auto; }
+  .content { flex: 1; min-width: 0; }
+
+  main { max-width: 920px; margin: 0 auto; padding: 24px 22px 90px; }
+  section.card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px; margin-bottom: 18px; scroll-margin-top: 72px;
+  }
+  /* Page-mode: exactly one settings panel is shown at a time (see wirePages in the script).
+     The body class is added by JS so the page stays fully readable if scripting fails. */
+  body.pages-ready section.card { display: none; }
+  body.pages-ready section.card.page-active { display: block; }
+  section.card > h2 {
+    margin: 0 0 4px; font-weight: 600; letter-spacing: .4px; text-transform: uppercase;
+    color: var(--accent); font-size: 12px;
+  }
+  section.card > p.help { margin: 0 0 14px; color: var(--text-secondary); font-size: 12.5px; line-height: 1.55; }
+  h3.subhead { margin: 16px 0 6px; font-size: 11px; letter-spacing: .5px; text-transform: uppercase; color: var(--text-tertiary); }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+  .grid.three { grid-template-columns: 1fr 1fr 1fr; }
+  .grid .full { grid-column: 1 / -1; }
+  label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-secondary); }
+  label .hint { font-size: 11px; color: var(--text-tertiary); margin-top: 1px; }
+  input[type=text], input[type=number], input[type=url], input[type=password], select, textarea {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border-2);
+    border-radius: 6px; padding: 8px 10px; font-size: 13px; font-family: var(--font); width: 100%;
+    transition: border-color .15s;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent-2); }
+  textarea { resize: vertical; min-height: 76px; font-family: var(--mono); font-size: 12px; }
+  .switch {
+    display: flex; flex-direction: row; align-items: center; justify-content: flex-start;
+    gap: 10px; cursor: pointer; user-select: none; text-align: left;
+  }
+  .switch input { width: auto; flex: 0 0 auto; margin: 0; }
+  .note {
+    background: rgba(245,183,76,.08); border: 1px solid rgba(245,183,76,.35);
+    color: #f0d18f; padding: 10px 12px; border-radius: 6px; font-size: 12px; line-height: 1.5;
+    margin-top: 10px;
+  }
+  .note.info { background: rgba(47,208,164,.06); border-color: rgba(47,208,164,.3); color: #a4edcf; }
+  .actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end; margin-top: 12px; }
+  button.primary {
+    background: var(--accent); color: #07231c; border: none; border-radius: 6px;
+    padding: 10px 22px; font-weight: 600; font-size: 13px; cursor: pointer;
+    transition: background .15s;
+  }
+  button.primary:hover { background: var(--accent-2); color: #fff; }
+  button.primary:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost {
+    background: transparent; color: var(--text-secondary); border: 1px solid var(--border-2);
+    border-radius: 6px; padding: 10px 16px; font-size: 13px; cursor: pointer;
+  }
+  button.ghost:hover { color: var(--text); border-color: var(--accent-2); }
+  button.sm { padding: 5px 11px; font-size: 11.5px; }
+  button.danger { color: var(--danger); border-color: rgba(242,107,107,.4); }
+  button.danger:hover { color: #fff; background: var(--danger); border-color: var(--danger); }
+  .users-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .user-row {
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+    font-family: var(--mono); font-size: 12px;
+  }
+  .user-row .who { flex: 1; color: var(--text); }
+  .user-row .badge {
+    font-family: var(--font); font-size: 10.5px; padding: 2px 7px;
+    border-radius: 999px; background: var(--panel-3); color: var(--text-secondary);
+  }
+  .user-row .badge.admin { color: var(--accent); }
+  .empty { text-align: center; color: var(--text-tertiary); font-size: 12px; padding: 10px; }
+
+  .row-list { display: flex; flex-direction: column; gap: 6px; }
+  .entity-row {
+    display: flex; gap: 12px; align-items: center; padding: 10px 12px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .entity-info { flex: 1; min-width: 0; }
+  .entity-name { font-weight: 600; font-family: var(--mono); font-size: 12.5px; color: var(--text); }
+  .entity-meta { color: var(--text-tertiary); font-size: 11px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .entity-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .entity-badges .badge {
+    font-size: 10px; padding: 2px 7px; border-radius: 4px; background: var(--panel-3);
+    color: var(--text-secondary); font-family: var(--font); white-space: nowrap;
+  }
+  .entity-badges .badge.ok { color: var(--accent); background: rgba(47,208,164,.12); }
+  .entity-badges .badge.warn { color: var(--warn); background: rgba(245,183,76,.12); }
+  .entity-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+  details.add-form { margin-top: 14px; border: 1px dashed var(--border-2); border-radius: 6px; padding: 4px 10px 10px; }
+  details.add-form summary { cursor: pointer; padding: 8px 0; font-size: 12px; color: var(--accent); font-weight: 600; list-style: none; }
+  details.add-form summary::-webkit-details-marker { display: none; }
+  details.add-form summary::before { content: "+ "; margin-right: 4px; }
+  details.add-form[open] summary::before { content: "− "; }
+  code { font-family: var(--mono); font-size: 12px; background: var(--panel-3); padding: 1px 5px; border-radius: 4px; }
+
+  @media (max-width: 760px) {
+    .layout { flex-direction: column; }
+    .sidebar { position: static; width: 100%; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+    .sidebar nav { flex-direction: row; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Settings</h1>
+  <span class="sub">OpenImageGen control panel</span>
+  <span class="spacer"></span>
+  <span id="statusPill" class="pill">Loading…</span>
+  <a href="/webui" title="Back to Studio">← Studio</a>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="group">Configuration</div>
+    <nav id="settingsNav">
+      <a href="#models" data-target="models"><span class="dot"></span>Models</a>
+      <a href="#server" data-target="server"><span class="dot"></span>Server &amp; HTTPS</a>
+      <a href="#llm" data-target="llm"><span class="dot"></span>Prompt LLM</a>
+      <a href="#plugins" data-target="plugins"><span class="dot"></span>Plugins &amp; Nodes</a>
+      <a href="#subworkflows" data-target="subworkflows"><span class="dot"></span>Sub-workflows</a>
+      <div class="group" style="margin-top:8px">Access &amp; Runtime</div>
+      <a href="#auth" data-target="auth"><span class="dot"></span>Authentication</a>
+      <a href="#runtime" data-target="runtime"><span class="dot"></span>Runtime</a>
+    </nav>
+  </aside>
+
+  <div class="content">
+  <main>
+    <!-- ========== MODELS ========== -->
+    <section class="card" id="models">
+      <h2>Models</h2>
+      <p class="help">
+        Configured checkpoints and hosted models. <strong>Download</strong> fetches weights into the model cache,
+        <strong>Load</strong> places a model in memory, <strong>Unload</strong> frees VRAM. Downloads run in the
+        background; the server reports progress via <code>/v1/downloads</code>.
+      </p>
+      <div id="modelsList" class="row-list">
+        <div class="empty">Loading models…</div>
+      </div>
+
+      <details class="add-form" id="addModelDetails">
+        <summary>Add a model</summary>
+        <div class="grid" style="margin-top:8px">
+          <label>Model key (identifier)
+            <input id="newModelKey" type="text" placeholder="my_sdxl_base" autocomplete="off">
+          </label>
+          <label>Adapter type
+            <select id="newModelType"></select>
+          </label>
+          <label class="full">Repository or local path
+            <input id="newModelName" type="text" placeholder="stabilityai/stable-diffusion-xl-base-1.0">
+          </label>
+          <div id="newModelHostedFields" class="full" style="display:none">
+            <div class="grid">
+              <label>Base URL <span class="hint">(OpenAI-compatible)</span>
+                <input id="newModelBaseUrl" type="url" placeholder="https://api.openai.com/v1">
+              </label>
+              <label>API key environment variable
+                <input id="newModelKeyEnv" type="text" placeholder="OPENAI_API_KEY">
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="actions" style="justify-content:flex-start;margin-top:12px">
+          <button type="button" class="primary" id="addModelBtn">Add model</button>
+          <button type="button" class="ghost sm" id="refreshModelsBtn">Refresh list</button>
+        </div>
+      </details>
+    </section>
+
+    <form id="settingsForm" autocomplete="off">
+
+      <!-- ========== SERVER ========== -->
+      <section class="card" id="server">
+        <h2>Server &amp; HTTPS</h2>
+        <p class="help">
+          Listener host, HTTP/HTTPS ports, and TLS paths. Persisted to <code>config.toml</code>;
+          <strong>requires a restart</strong> to take effect. When running behind a reverse proxy, leave HTTPS off here.
+        </p>
+        <div class="grid">
+          <label>Host
+            <input type="text" name="server.host" placeholder="0.0.0.0">
+          </label>
+          <label>HTTP port
+            <input type="number" name="server.port" min="1" max="65535" placeholder="9630">
+          </label>
+          <label class="switch full"><input type="checkbox" name="server.enable_https"> Enable HTTPS listener</label>
+          <label>HTTPS port
+            <input type="number" name="server.https_port" min="1" max="65535" placeholder="9631">
+          </label>
+          <label>SSL certificate file (PEM)
+            <input type="text" name="server.ssl_certfile" placeholder="/path/to/cert.pem">
+          </label>
+          <label class="full">SSL private key file (PEM)
+            <input type="text" name="server.ssl_keyfile" placeholder="/path/to/key.pem">
+          </label>
+          <label class="full">CORS origins (comma separated, * for all)
+            <input type="text" name="server.cors_origins" placeholder="*">
+          </label>
+        </div>
+      </section>
+
+      <!-- ========== LLM ========== -->
+      <section class="card" id="llm">
+        <h2>Prompt Enhancement LLM</h2>
+        <p class="help">
+          Any OpenAI-compatible <code>/chat/completions</code> endpoint (Ollama, LM Studio, vLLM). The API key is
+          read from the environment variable named below — never stored in this file.
+        </p>
+        <div class="grid">
+          <label class="switch full"><input type="checkbox" name="llm.enabled"> Enable prompt enhancement</label>
+          <label class="full">Base URL
+            <input type="url" name="llm.base_url" placeholder="http://127.0.0.1:11434/v1">
+          </label>
+          <label>Model ID
+            <input type="text" name="llm.model" placeholder="llama3.1:latest">
+          </label>
+          <label>API key environment variable
+            <input type="text" name="llm.api_key_env" placeholder="OPENAI_API_KEY">
+          </label>
+          <label>Timeout (seconds)
+            <input type="number" name="llm.timeout_seconds" min="1" max="3600">
+          </label>
+          <label>Temperature
+            <input type="number" step=".05" name="llm.temperature" min="0" max="5">
+          </label>
+          <label>Max tokens
+            <input type="number" name="llm.max_tokens" min="1" max="32768">
+          </label>
+          <label class="switch full"><input type="checkbox" name="llm.verify_ssl"> Verify SSL certificates</label>
+          <label class="full">Additional system prompt (optional)
+            <textarea name="llm.system_prompt" rows="3" placeholder="Extra instructions appended to the enhancer prompt."></textarea>
+          </label>
+        </div>
+      </section>
+
+      <!-- ========== PLUGINS / NODE PACKS ========== -->
+      <section class="card" id="plugins">
+        <h2>Plugins &amp; Custom Nodes</h2>
+        <p class="help">
+          Trusted Python node packs extend the workflow editor with new operations. These execute server-side code,
+          so only point paths at directories you control. Never add user-upload directories.
+        </p>
+        <div class="grid">
+          <label class="switch full"><input type="checkbox" name="plugins.enabled"> Enable plugin loading</label>
+          <label class="full">Plugin import paths (one per line)
+            <textarea name="plugins.paths" rows="4" placeholder="./nodes"></textarea>
+          </label>
+          <label class="full">Node pack install directory
+            <input type="text" name="plugins.install_dir" placeholder="./nodes/installed">
+          </label>
+        </div>
+
+        <h3 class="subhead">Installed node packs</h3>
+        <div id="nodePacksList" class="row-list">
+          <div class="empty">Loading node packs…</div>
+        </div>
+
+        <details class="add-form" id="installPackDetails">
+          <summary>Install a node pack from a git repository</summary>
+          <div class="grid" style="margin-top:8px">
+            <label class="full">Https git URL
+              <input id="packUrl" type="url" placeholder="https://github.com/you/oig-node-pack.git" autocomplete="off">
+            </label>
+            <label>Install as
+              <input id="packName" type="text" placeholder="my_node_pack" autocomplete="off">
+              <span class="hint">Optional — defaults to the repo name.</span>
+            </label>
+          </div>
+          <div class="note info" style="margin-top:10px">
+            The repository is shallow-cloned into the install directory above and appended to the plugin import paths.
+            The repo must expose its <code>.py</code> node modules at the repository root.
+          </div>
+          <div class="actions" style="justify-content:flex-start;margin-top:12px">
+            <button type="button" class="primary" id="installPackBtn">Install</button>
+            <button type="button" class="ghost sm" id="reloadNodesBtn">Reload nodes now</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- ========== SUB-WORKFLOWS ========== -->
+      <section class="card" id="subworkflows">
+        <h2>Sub-workflows</h2>
+        <p class="help">
+          Saved workflow graphs that can be dropped into any workflow as a single node
+          (category <em>Sub-workflows</em>). Toggle <strong>Editor-callable</strong> to expose them in the
+          Studio's <em>Workflow plugin</em> dropdown. Build one with the <strong>+ Sub-workflow</strong> button
+          in the graph editor.
+        </p>
+        <div id="subWfList" class="row-list">
+          <div class="empty">Loading sub-workflows…</div>
+        </div>
+        <div class="actions" style="justify-content:flex-start;margin-top:12px">
+          <button type="button" class="ghost sm" id="refreshSubWfBtn">Refresh list</button>
+          <a href="/workflow" class="ghost sm" style="padding:10px 16px;border-radius:6px;display:inline-flex;align-items:center;gap:6px;text-decoration:none">Open workflow editor →</a>
+        </div>
+      </section>
+
+      <!-- ========== AUTH ========== -->
+      <section class="card" id="auth">
+        <h2>Authentication</h2>
+        <p class="help">
+          <strong>Single-user / local (default):</strong> auth is off and the local caller is a silent administrator —
+          no API key or connection step is required. Enable <em>Require API keys</em> to switch to
+          <strong>multi-user</strong> mode, which enforces X-API-Key / Bearer tokens, per-user quotas and optional SSO.
+        </p>
+        <div class="grid">
+          <label class="switch full"><input type="checkbox" name="auth.enabled" id="authEnabled"> Require API keys (multi-user)</label>
+          <label class="switch full"><input type="checkbox" name="auth.allow_anonymous"> Allow anonymous when auth is enabled</label>
+          <label class="switch full"><input type="checkbox" name="auth.anonymous_is_admin"> Single-user: grant the local caller admin when auth is disabled</label>
+        </div>
+
+        <h3 class="subhead">API users (multi-user mode)</h3>
+        <div class="users-list" id="authUsers"></div>
+
+        <details class="add-form" id="addUserDetails">
+          <summary>Add an API user</summary>
+          <div class="grid" style="margin-top:8px">
+            <label>User id
+              <input id="newUserId" type="text" placeholder="alice" autocomplete="off">
+            </label>
+            <label class="switch" style="align-self:end"><input type="checkbox" id="newUserAdmin"> Administrator</label>
+            <label>Quota per hour
+              <input id="newUserQuota" type="number" min="1" value="200">
+            </label>
+            <label>Max concurrent jobs
+              <input id="newUserConcurrency" type="number" min="1" value="2">
+            </label>
+          </div>
+          <div class="actions" style="justify-content:flex-start;margin-top:12px">
+            <button type="button" class="primary" id="addUserBtn">Create user &amp; key</button>
+          </div>
+        </details>
+
+        <h3 class="subhead">Single sign-on (optional)</h3>
+        <p class="help" style="margin-top:0">
+          Optional OAuth2 / OIDC login, only meaningful when multi-user mode is enabled. The client secret is read
+          from the named environment variable — never stored in the config file.
+        </p>
+        <div class="grid" id="ssoFields">
+          <label class="switch full"><input type="checkbox" name="auth.sso.enabled"> Enable single sign-on</label>
+          <label>Provider
+            <input type="text" name="auth.sso.provider" placeholder="oidc / google / github">
+          </label>
+          <label>Issuer URL
+            <input type="url" name="auth.sso.issuer" placeholder="https://accounts.example.com">
+          </label>
+          <label>Client ID
+            <input type="text" name="auth.sso.client_id" placeholder="openimagegen">
+          </label>
+          <label>Client secret env var
+            <input type="text" name="auth.sso.client_secret_env" placeholder="OIG_SSO_CLIENT_SECRET">
+          </label>
+          <label class="full">Admin group / claim
+            <input type="text" name="auth.sso.admin_group" placeholder="admins">
+            <span class="hint">IdP group or claim mapped to administrator rights.</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- ========== RUNTIME ========== -->
+      <section class="card" id="runtime">
+        <h2>Runtime</h2>
+        <p class="help">Default model, artifact storage, and model cache location. Model cache changes take effect for new downloads immediately; Hugging Face environment variables apply fully after a server restart. Use the <strong>Move models</strong> control below to relocate the current cache to another disk without a restart — it copies, repoints the config, then removes the old files (or use <code>openimagegen migrate --to &lt;path&gt; --move --set-default</code> from the CLI).</p>
+        <div class="grid">
+          <label>Default model
+            <select name="runtime.default_model" id="defaultModelSelect"></select>
+          </label>
+          <label>File retention (seconds)
+            <input type="number" name="runtime.file_retention_time" min="60">
+          </label>
+          <label>Cleanup interval (seconds)
+            <input type="number" name="runtime.cleanup_interval_seconds" min="30">
+          </label>
+          <label>Model cache directory
+            <input type="text" name="runtime.model_cache_dir" placeholder="./models">
+          </label>
+          <label>Output folder
+            <input type="text" name="runtime.output_folder" placeholder="./outputs">
+          </label>
+        </div>
+        <div class="full" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
+          <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
+            <label style="flex:1;min-width:280px">Move existing models to
+              <input type="text" id="migrateTarget" placeholder="D:\models" autocomplete="off">
+              <span class="hint">Copies every cached weight here, repoints the model cache, then frees the old folder. Runs in the background.</span>
+            </label>
+            <button type="button" class="ghost sm" id="migrateModelsBtn" style="margin-bottom:1px">Move models</button>
+          </div>
+          <div id="migrateStatus" class="hint" style="margin-top:6px"></div>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button type="button" class="ghost" id="reloadBtn">Reload</button>
+        <button type="submit" class="primary" id="saveBtn">Save settings</button>
+      </div>
+    </form>
+  </main>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+(() => {
+  const pill = document.getElementById('statusPill');
+  const form = document.getElementById('settingsForm');
+  const saveBtn = document.getElementById('saveBtn');
+  const authUsers = document.getElementById('authUsers');
+  const defaultModelSelect = document.getElementById('defaultModelSelect');
+  const modelsList = document.getElementById('modelsList');
+  const nodePacksList = document.getElementById('nodePacksList');
+  const newModelType = document.getElementById('newModelType');
+  const newModelHostedFields = document.getElementById('newModelHostedFields');
+  const installPackDetails = document.getElementById('installPackDetails');
+  const addModelDetails = document.getElementById('addModelDetails');
+
+  function authHeaders(extra) {
+    const headers = { 'Content-Type': 'application/json' };
+    try {
+      const key = localStorage.getItem('oig_api_key_v1');
+      if (key) headers['X-API-Key'] = key;
+    } catch {}
+    return { ...headers, ...(extra || {}) };
+  }
+
+  function setPill(text, kind = '') {
+    pill.textContent = text;
+    pill.className = 'pill' + (kind ? ' ' + kind : '');
+  }
+
+  function toast(message, kind = 'info', duration = 3200) {
+    let host = document.getElementById('toasts');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'toasts';
+      host.style.cssText = 'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;z-index:200;max-width:420px';
+      document.body.appendChild(host);
+    }
+    const item = document.createElement('div');
+    item.textContent = message;
+    item.style.cssText = 'padding:10px 14px;border-radius:8px;border:1px solid ' +
+      (kind === 'error' ? 'rgba(242,107,107,.5);background:#2a1518;color:#f8b6b6'
+        : kind === 'success' ? 'rgba(47,208,164,.5);background:#12231d;color:#a4edcf'
+        : 'var(--border-2);background:var(--panel);color:var(--text)');
+    item.style.fontSize = '12.5px';
+    item.style.lineHeight = '1.4';
+    host.appendChild(item);
+    setTimeout(() => item.remove(), duration);
+  }
+
+  function input(name) {
+    return form.querySelector(`[name="${name}"]`);
+  }
+
+  function splitOrigins(text) {
+    return String(text || '')
+      .split(',')
+      .map(part => part.trim())
+      .filter(Boolean);
+  }
+
+  // ---------- Form fill / collect ----------
+  function fillForm(data) {
+    const server = data.server || {};
+    const llm = data.llm || {};
+    const auth = data.auth || {};
+    const sso = auth.sso || {};
+    const runtime = data.runtime || {};
+    const plugins = data.plugins || {};
+
+    input('server.host').value = server.host ?? '';
+    input('server.port').value = server.port ?? '';
+    input('server.enable_https').checked = !!server.enable_https;
+    input('server.https_port').value = server.https_port ?? '';
+    input('server.ssl_certfile').value = server.ssl_certfile ?? '';
+    input('server.ssl_keyfile').value = server.ssl_keyfile ?? '';
+    input('server.cors_origins').value = (server.cors_origins || []).join(', ');
+
+    input('llm.enabled').checked = !!llm.enabled;
+    input('llm.base_url').value = llm.base_url ?? '';
+    input('llm.model').value = llm.model ?? '';
+    input('llm.api_key_env').value = llm.api_key_env ?? '';
+    input('llm.timeout_seconds').value = llm.timeout_seconds ?? 60;
+    input('llm.temperature').value = llm.temperature ?? 0.7;
+    input('llm.max_tokens').value = llm.max_tokens ?? 512;
+    input('llm.verify_ssl').checked = llm.verify_ssl !== false;
+    input('llm.system_prompt').value = llm.system_prompt ?? '';
+
+    input('auth.enabled').checked = !!auth.enabled;
+    input('auth.allow_anonymous').checked = auth.allow_anonymous !== false;
+    input('auth.anonymous_is_admin').checked = auth.anonymous_is_admin !== false;
+    input('auth.sso.enabled').checked = !!sso.enabled;
+    input('auth.sso.provider').value = sso.provider ?? '';
+    input('auth.sso.issuer').value = sso.issuer ?? '';
+    input('auth.sso.client_id').value = sso.client_id ?? '';
+    input('auth.sso.client_secret_env').value = sso.client_secret_env ?? '';
+    input('auth.sso.admin_group').value = sso.admin_group ?? '';
+
+    // Plugins
+    input('plugins.enabled').checked = !!plugins.enabled;
+    input('plugins.paths').value = (plugins.paths || []).join('\n');
+    input('plugins.install_dir').value = plugins.install_dir || './nodes/installed';
+
+    // Default-model dropdown
+    defaultModelSelect.innerHTML = '';
+    const models = runtime.available_models || [];
+    if (!models.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No models configured';
+      defaultModelSelect.appendChild(opt);
+    } else {
+      models.forEach(key => {
+        const opt = document.createElement('option');
+        opt.value = key;
+        opt.textContent = key;
+        if (key === runtime.default_model) opt.selected = true;
+        defaultModelSelect.appendChild(opt);
+      });
+    }
+
+    input('runtime.file_retention_time').value = runtime.file_retention_time ?? 3600;
+    input('runtime.cleanup_interval_seconds').value = runtime.cleanup_interval_seconds ?? 900;
+    input('runtime.model_cache_dir').value = runtime.model_cache_dir ?? './models';
+    input('runtime.output_folder').value = runtime.output_folder ?? './outputs';
+
+    // Auth users
+    authUsers.replaceChildren();
+    const users = auth.users || [];
+    if (!users.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = auth.enabled
+        ? 'No API users yet — create them below or via the CLI.'
+        : 'Single-user mode. Enable “Require API keys” above to manage users.';
+      authUsers.appendChild(empty);
+    } else {
+      users.forEach(user => {
+        const row = document.createElement('div');
+        row.className = 'user-row';
+        const who = document.createElement('span');
+        who.className = 'who';
+        who.textContent = user.user_id + '  ' + (user.key_hint || '');
+        const admin = document.createElement('span');
+        admin.className = 'badge' + (user.is_admin ? ' admin' : '');
+        admin.textContent = user.is_admin ? 'ADMIN' : 'USER';
+        row.append(who, admin);
+        authUsers.appendChild(row);
+      });
+    }
+  }
+
+  function collectPayload() {
+    return {
+      server: {
+        host: input('server.host').value.trim(),
+        port: parseInt(input('server.port').value, 10) || 9630,
+        enable_https: input('server.enable_https').checked,
+        https_port: parseInt(input('server.https_port').value, 10) || 9631,
+        ssl_certfile: input('server.ssl_certfile').value.trim(),
+        ssl_keyfile: input('server.ssl_keyfile').value.trim(),
+        cors_origins: splitOrigins(input('server.cors_origins').value),
+      },
+      llm: {
+        enabled: input('llm.enabled').checked,
+        base_url: input('llm.base_url').value.trim(),
+        model: input('llm.model').value.trim(),
+        api_key_env: input('llm.api_key_env').value.trim(),
+        timeout_seconds: parseInt(input('llm.timeout_seconds').value, 10) || 60,
+        temperature: parseFloat(input('llm.temperature').value) || 0.7,
+        max_tokens: parseInt(input('llm.max_tokens').value, 10) || 512,
+        verify_ssl: input('llm.verify_ssl').checked,
+        system_prompt: input('llm.system_prompt').value,
+      },
+      auth: {
+        enabled: input('auth.enabled').checked,
+        allow_anonymous: input('auth.allow_anonymous').checked,
+        anonymous_is_admin: input('auth.anonymous_is_admin').checked,
+        sso: {
+          enabled: input('auth.sso.enabled').checked,
+          provider: input('auth.sso.provider').value.trim(),
+          issuer: input('auth.sso.issuer').value.trim(),
+          client_id: input('auth.sso.client_id').value.trim(),
+          client_secret_env: input('auth.sso.client_secret_env').value.trim(),
+          admin_group: input('auth.sso.admin_group').value.trim(),
+        },
+      },
+      plugins: {
+        enabled: input('plugins.enabled').checked,
+        paths: input('plugins.paths').value
+          .split('\n')
+          .map(line => line.trim())
+          .filter(Boolean),
+        install_dir: input('plugins.install_dir').value.trim() || './nodes/installed',
+      },
+      runtime: {
+        default_model: defaultModelSelect.value,
+        file_retention_time: parseInt(input('runtime.file_retention_time').value, 10) || 3600,
+        cleanup_interval_seconds: parseInt(input('runtime.cleanup_interval_seconds').value, 10) || 900,
+        model_cache_dir: input('runtime.model_cache_dir').value.trim() || './models',
+        output_folder: input('runtime.output_folder').value.trim() || './outputs',
+      },
+    };
+  }
+
+  // ---------- Settings load / save ----------
+  // The form must never become a read-only dead-end. Controls are editable by
+  // default; only a genuine, non-admin auth rejection disables saving.
+  function setFormEditable(editable) {
+    form.querySelectorAll('input, select, textarea').forEach(el => { el.disabled = !editable; });
+    saveBtn.disabled = !editable;
+    document.getElementById('reloadBtn').disabled = false;
+  }
+
+  async function loadSettings() {
+    setPill('Loading…');
+    try {
+      const response = await fetch('/v1/settings', { headers: authHeaders() });
+      if (response.status === 403) {
+        // Keep fields visible/interactable so the operator can still inspect and
+        // adjust values; saving will surface the same permission error clearly.
+        setFormEditable(true);
+        setPill('Read-only (admin required)', 'err');
+        modelsList.innerHTML = '<div class="empty">Administrator access required to change settings.</div>';
+        nodePacksList.innerHTML = '<div class="empty">Administrator access required.</div>';
+        // Never leave the adapter <select> empty: fall back to the built-in list.
+        populateAdapterTypes([]);
+        return;
+      }
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail || `HTTP ${response.status}`);
+      }
+      const data = await response.json();
+      fillForm(data);
+      setFormEditable(true);
+      setPill('Ready', 'ok');
+      populateAdapterTypes(data.adapters || []);
+    } catch (error) {
+      setFormEditable(true);
+      setPill('Load failed', 'err');
+      console.error(error);
+    }
+  }
+
+  function populateAdapterTypes(adapters) {
+    const previous = newModelType.value;
+    newModelType.replaceChildren();
+    const list = (adapters && adapters.length)
+      ? adapters
+      : ['stable_diffusion', 'stable_diffusion_xl', 'stable_diffusion_3',
+         'flux', 'flux_gguf', 'qwen_image', 'qwen_image_edit', 'qwen_image_layered',
+         'pixart_sigma', 'sana', 'kandinsky', 'openai_image'];
+    list.forEach(type => {
+      const opt = document.createElement('option');
+      opt.value = type;
+      opt.textContent = type;
+      newModelType.appendChild(opt);
+    });
+    if (previous && [...newModelType.options].some(o => o.value === previous)) {
+      newModelType.value = previous;
+    }
+    toggleHostedFields();
+  }
+
+  function toggleHostedFields() {
+    newModelHostedFields.style.display = newModelType.value === 'openai_image' ? '' : 'none';
+  }
+
+  // ---------- Models management ----------
+  async function loadModels() {
+    modelsList.innerHTML = '<div class="empty">Loading models…</div>';
+    try {
+      const [configsResp, modelsResp] = await Promise.all([
+        fetch('/v1/model-configs', { headers: authHeaders() }),
+        fetch('/models', { headers: authHeaders() }),
+      ]);
+      if (configsResp.status === 403) {
+        modelsList.innerHTML = '<div class="empty">Administrator access required.</div>';
+        populateAdapterTypes([]);
+        return;
+      }
+      if (!configsResp.ok) {
+        throw new Error(`Could not load model configs (HTTP ${configsResp.status}).`);
+      }
+      const configs = await configsResp.json();
+      const live = modelsResp.ok ? await modelsResp.json() : { available_models: [] };
+      const byKey = {};
+      (live.available_models || []).forEach(m => { byKey[m.key] = m; });
+      renderModels(configs.models || {}, byKey);
+    } catch (error) {
+      modelsList.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = `Could not load models: ${error.message}`;
+      modelsList.appendChild(empty);
+    }
+  }
+
+  function renderModels(configs, liveByKey) {
+    modelsList.replaceChildren();
+    const entries = Object.entries(configs);
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = 'No models are configured yet. Use “Add a model” below to register a checkpoint.';
+      modelsList.appendChild(empty);
+      return;
+    }
+    entries.forEach(([key, cfg]) => {
+      const live = liveByKey[key] || {};
+      modelsList.appendChild(buildModelRow(key, cfg, live));
+    });
+  }
+
+  function buildModelRow(key, cfg, live) {
+    const row = document.createElement('div');
+    row.className = 'entity-row';
+
+    const info = document.createElement('div');
+    info.className = 'entity-info';
+    const name = document.createElement('div');
+    name.className = 'entity-name';
+    name.textContent = key;
+    const meta = document.createElement('div');
+    meta.className = 'entity-meta';
+    const parts = [cfg.type || 'unknown', cfg.name || ''];
+    if (cfg.quantization) parts.push(cfg.quantization);
+    meta.textContent = parts.filter(Boolean).join(' · ');
+    info.append(name, meta);
+
+    const badges = document.createElement('div');
+    badges.className = 'entity-badges';
+    const dl = document.createElement('span');
+    dl.className = 'badge ' + (live.downloaded ? 'ok' : 'warn');
+    dl.textContent = live.downloaded ? 'Downloaded' : 'Not downloaded';
+    const ld = document.createElement('span');
+    ld.className = 'badge ' + (live.loaded ? 'ok' : '');
+    ld.textContent = live.loaded ? 'Loaded' : 'Not loaded';
+    badges.append(dl, ld);
+
+    const actions = document.createElement('div');
+    actions.className = 'entity-actions';
+
+    const dlBtn = document.createElement('button');
+    dlBtn.type = 'button';
+    dlBtn.className = 'ghost sm';
+    dlBtn.textContent = 'Download';
+    dlBtn.disabled = !!live.downloaded;
+    dlBtn.addEventListener('click', () => triggerDownload(key, dlBtn));
+    actions.appendChild(dlBtn);
+
+    const loadBtn = document.createElement('button');
+    loadBtn.type = 'button';
+    loadBtn.className = 'ghost sm';
+    loadBtn.textContent = live.loaded ? 'Unload' : 'Load';
+    loadBtn.addEventListener('click', () => toggleLoad(key, !!live.loaded, loadBtn));
+    actions.appendChild(loadBtn);
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'ghost sm danger';
+    removeBtn.textContent = 'Delete';
+    removeBtn.addEventListener('click', () => removeModel(key));
+    actions.appendChild(removeBtn);
+
+    row.append(info, badges, actions);
+    return row;
+  }
+
+  async function triggerDownload(key, btn) {
+    btn.disabled = true;
+    btn.textContent = 'Starting…';
+    try {
+      const resp = await fetch(`/v1/model-configs/${encodeURIComponent(key)}/download`, {
+        method: 'POST', headers: authHeaders(),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`Download started for ${key}.`, 'success');
+      pollDownload(key);
+    } catch (error) {
+      btn.disabled = false;
+      btn.textContent = 'Download';
+      toast(`Download failed: ${error.message}`, 'error');
+    }
+  }
+
+  async function pollDownload(key) {
+    const started = Date.now();
+    btnLoop: while (Date.now() - started < 15 * 60 * 1000) {
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      let jobs = [];
+      try {
+        const resp = await fetch('/v1/downloads', { headers: authHeaders() });
+        if (!resp.ok) break btnLoop;
+        jobs = (await resp.json()).jobs || [];
+      } catch { break btnLoop; }
+      const active = jobs.some(job =>
+        (job.status === 'pending' || job.status === 'running') &&
+        Array.isArray(job.model_keys) && job.model_keys.includes(key)
+      );
+      if (!active) {
+        await loadModels();
+        return;
+      }
+    }
+    await loadModels();
+  }
+
+  async function toggleLoad(key, isLoaded, btn) {
+    btn.disabled = true;
+    const previous = btn.textContent;
+    btn.textContent = isLoaded ? 'Unloading…' : 'Loading…';
+    try {
+      const path = isLoaded
+        ? `/models/${encodeURIComponent(key)}/unload`
+        : `/models/${encodeURIComponent(key)}/load`;
+      const resp = await fetch(path, { method: 'POST', headers: authHeaders() });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`${isLoaded ? 'Unloaded' : 'Loaded'} ${key}.`, 'success');
+      await loadModels();
+    } catch (error) {
+      btn.disabled = false;
+      btn.textContent = previous;
+      toast(`${isLoaded ? 'Unload' : 'Load'} failed: ${error.message}`, 'error');
+    }
+  }
+
+  async function removeModel(key) {
+    if (!confirm(`Delete model configuration “${key}”? Weights on disk are not removed.`)) return;
+    try {
+      const resp = await fetch(`/v1/model-configs/${encodeURIComponent(key)}`, {
+        method: 'DELETE', headers: authHeaders(),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`Model ${key} removed.`, 'success');
+      await Promise.all([loadSettings(), loadModels()]);
+    } catch (error) {
+      toast(`Delete failed: ${error.message}`, 'error');
+    }
+  }
+
+  async function addModel() {
+    const key = document.getElementById('newModelKey').value.trim();
+    const type = newModelType.value;
+    const name = document.getElementById('newModelName').value.trim();
+    if (!key || !type || !name) {
+      toast('Model key, type, and repository are all required.', 'warn');
+      return;
+    }
+    const payload = { name, type };
+    if (type === 'openai_image') {
+      const baseUrl = document.getElementById('newModelBaseUrl').value.trim();
+      const apiKeyEnv = document.getElementById('newModelKeyEnv').value.trim();
+      if (baseUrl) payload.base_url = baseUrl;
+      if (apiKeyEnv) payload.api_key_env = apiKeyEnv;
+    }
+    const btn = document.getElementById('addModelBtn');
+    btn.disabled = true;
+    btn.textContent = 'Adding…';
+    try {
+      const resp = await fetch(`/v1/model-configs/${encodeURIComponent(key)}`, {
+        method: 'PUT', headers: authHeaders(), body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`Model “${key}” added.`, 'success');
+      document.getElementById('newModelKey').value = '';
+      document.getElementById('newModelName').value = '';
+      document.getElementById('newModelBaseUrl').value = '';
+      document.getElementById('newModelKeyEnv').value = '';
+      addModelDetails.open = false;
+      await Promise.all([loadSettings(), loadModels()]);
+    } catch (error) {
+      toast(`Add failed: ${error.message}`, 'error', 5000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Add model';
+    }
+  }
+
+  // ---------- API users ----------
+  async function addUser() {
+    const userId = document.getElementById('newUserId').value.trim();
+    if (!userId) { toast('Enter a user id.', 'warn'); return; }
+    const btn = document.getElementById('addUserBtn');
+    btn.disabled = true;
+    btn.textContent = 'Creating…';
+    try {
+      const resp = await fetch('/v1/users', {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify({
+          user_id: userId,
+          is_admin: document.getElementById('newUserAdmin').checked,
+          quota_per_hour: parseInt(document.getElementById('newUserQuota').value, 10) || 200,
+          max_concurrent_jobs: parseInt(document.getElementById('newUserConcurrency').value, 10) || 2,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`Created “${userId}”. API key: ${data.api_key || '(shown once)'}`, 'success', 12000);
+      document.getElementById('newUserId').value = '';
+      document.getElementById('addUserDetails').open = false;
+      await loadSettings();
+    } catch (error) {
+      toast(`Create failed: ${error.message}`, 'error', 6000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Create user & key';
+    }
+  }
+
+  // ---------- Node packs ----------
+  async function loadNodePacks() {
+    nodePacksList.innerHTML = '<div class="empty">Loading node packs…</div>';
+    try {
+      const resp = await fetch('/v1/nodes/packs', { headers: authHeaders() });
+      if (resp.status === 403) {
+        nodePacksList.innerHTML = '<div class="empty">Administrator access required.</div>';
+        return;
+      }
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      renderNodePacks(data.packs || [], data.install_dir || '');
+    } catch (error) {
+      nodePacksList.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = `Could not load node packs: ${error.message}`;
+      nodePacksList.appendChild(empty);
+    }
+  }
+
+  function renderNodePacks(packs, installDir) {
+    nodePacksList.replaceChildren();
+    if (!installDir) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = 'No install directory configured.';
+      nodePacksList.appendChild(empty);
+      return;
+    }
+    if (!packs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = `No packs installed under ${installDir}.`;
+      nodePacksList.appendChild(empty);
+      return;
+    }
+    packs.forEach(pack => {
+      const row = document.createElement('div');
+      row.className = 'entity-row';
+
+      const info = document.createElement('div');
+      info.className = 'entity-info';
+      const name = document.createElement('div');
+      name.className = 'entity-name';
+      name.textContent = pack.name;
+      const meta = document.createElement('div');
+      meta.className = 'entity-meta';
+      meta.textContent = pack.path;
+      info.append(name, meta);
+
+      const badges = document.createElement('div');
+      badges.className = 'entity-badges';
+      const inPaths = document.createElement('span');
+      inPaths.className = 'badge ' + (pack.in_paths ? 'ok' : 'warn');
+      inPaths.textContent = pack.in_paths ? 'In import paths' : 'Not imported';
+      badges.appendChild(inPaths);
+
+      const actions = document.createElement('div');
+      actions.className = 'entity-actions';
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'ghost sm danger';
+      rm.textContent = 'Remove';
+      rm.addEventListener('click', () => uninstallPack(pack.name));
+      actions.appendChild(rm);
+
+      row.append(info, badges, actions);
+      nodePacksList.appendChild(row);
+    });
+  }
+
+  async function uninstallPack(name) {
+    if (!confirm(`Remove installed node pack “${name}”? Files on disk will be deleted.`)) return;
+    try {
+      const resp = await fetch(`/v1/nodes/install/${encodeURIComponent(name)}`, {
+        method: 'DELETE', headers: authHeaders(),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`Node pack “${name}” removed.`, 'success');
+      if (Array.isArray(data.errors) && data.errors.length) {
+        toast(`Plugin reload warnings: ${data.errors.join('; ')}`, 'error', 6000);
+      }
+      await Promise.all([loadSettings(), loadNodePacks()]);
+    } catch (error) {
+      toast(`Remove failed: ${error.message}`, 'error', 5000);
+    }
+  }
+
+  async function installPack() {
+    const url = document.getElementById('packUrl').value.trim();
+    const name = document.getElementById('packName').value.trim();
+    if (!url) {
+      toast('Repository URL is required.', 'warn');
+      return;
+    }
+    if (!url.startsWith('https://')) {
+      toast('Only https:// repository URLs are supported.', 'warn');
+      return;
+    }
+    const btn = document.getElementById('installPackBtn');
+    btn.disabled = true;
+    btn.textContent = 'Installing…';
+    try {
+      const payload = { url };
+      if (name) payload.name = name;
+      const resp = await fetch('/v1/nodes/install', {
+        method: 'POST', headers: authHeaders(), body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`Installed "${data.name}" into ${data.installed_path}.`, 'success', 4500);
+      if (Array.isArray(data.errors) && data.errors.length) {
+        toast(`Plugin reload warnings: ${data.errors.join('; ')}`, 'error', 7000);
+      }
+      document.getElementById('packUrl').value = '';
+      document.getElementById('packName').value = '';
+      installPackDetails.open = false;
+      await Promise.all([loadSettings(), loadNodePacks()]);
+    } catch (error) {
+      toast(`Install failed: ${error.message}`, 'error', 6000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Install';
+    }
+  }
+
+  async function reloadNodesNow() {
+    const btn = document.getElementById('reloadNodesBtn');
+    btn.disabled = true;
+    const previous = btn.textContent;
+    btn.textContent = 'Reloading…';
+    try {
+      const resp = await fetch('/v1/nodes/reload', { method: 'POST', headers: authHeaders() });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      const count = Array.isArray(data.nodes) ? data.nodes.length : 0;
+      toast(`Reloaded nodes — ${count} total available.`, 'success');
+    } catch (error) {
+      toast(`Reload failed: ${error.message}`, 'error', 5000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = previous;
+    }
+  }
+
+  // ---------- Sub-workflows ----------
+  async function loadSubWorkflows() {
+    const host = document.getElementById('subWfList');
+    if (!host) return;
+    host.innerHTML = '<div class="empty">Loading sub-workflows…</div>';
+    try {
+      const resp = await fetch('/v1/subworkflows', { headers: authHeaders() });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      renderSubWorkflows(data.subworkflows || [], data.directory || '');
+    } catch (error) {
+      host.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = `Could not load sub-workflows: ${error.message}`;
+      host.appendChild(empty);
+    }
+  }
+
+  function renderSubWorkflows(list, directory) {
+    const host = document.getElementById('subWfList');
+    host.replaceChildren();
+    if (!list.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = directory
+        ? `No saved sub-workflows under ${directory}.`
+        : 'No saved sub-workflows.';
+      host.appendChild(empty);
+      return;
+    }
+    list.forEach(wf => {
+      const row = document.createElement('div');
+      row.className = 'entity-row';
+
+      const info = document.createElement('div');
+      info.className = 'entity-info';
+      const name = document.createElement('div');
+      name.className = 'entity-name';
+      name.textContent = wf.name || wf.id;
+      const meta = document.createElement('div');
+      meta.className = 'entity-meta';
+      const count = `${(wf.inputs || []).length} in / ${(wf.outputs || []).length} out`;
+      meta.textContent = `${wf.id} — ${count}${wf.description ? ' — ' + wf.description : ''}`;
+      info.append(name, meta);
+
+      const badges = document.createElement('div');
+      badges.className = 'entity-badges';
+      const nodeBadge = document.createElement('span');
+      nodeBadge.className = 'badge ok';
+      nodeBadge.textContent = 'Node';
+      const editorBadge = document.createElement('span');
+      editorBadge.className = 'badge' + (wf.editor && wf.editor.enabled ? ' ok' : '');
+      editorBadge.textContent = wf.editor && wf.editor.enabled ? 'Editor' : 'Not in editor';
+      badges.append(nodeBadge, editorBadge);
+
+      const actions = document.createElement('div');
+      actions.className = 'entity-actions';
+      const openBtn = document.createElement('a');
+      openBtn.className = 'ghost sm';
+      openBtn.href = `/v1/subworkflows/${encodeURIComponent(wf.id)}`;
+      openBtn.target = '_blank';
+      openBtn.rel = 'noopener';
+      openBtn.textContent = 'JSON';
+      openBtn.style.textDecoration = 'none';
+      actions.appendChild(openBtn);
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'ghost sm danger';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', () => deleteSubWorkflow(wf.id));
+      actions.appendChild(delBtn);
+
+      row.append(info, badges, actions);
+      host.appendChild(row);
+    });
+  }
+
+  async function deleteSubWorkflow(id) {
+    if (!confirm(`Delete sub-workflow “${id}”? Its node will be unregistered.`)) return;
+    try {
+      const resp = await fetch(`/v1/subworkflows/${encodeURIComponent(id)}`, {
+        method: 'DELETE', headers: authHeaders(),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(`Sub-workflow “${id}” deleted.`, 'success');
+      await loadSubWorkflows();
+    } catch (error) {
+      toast(`Delete failed: ${error.message}`, 'error', 5000);
+    }
+  }
+
+  // ---------- Model cache migration ----------
+  async function runModelMigration() {
+    const targetInput = document.getElementById('migrateTarget');
+    const status = document.getElementById('migrateStatus');
+    const btn = document.getElementById('migrateModelsBtn');
+    const destination = (targetInput.value || '').trim();
+    const current = (input('runtime.model_cache_dir').value || '').trim();
+
+    if (!destination) {
+      toast('Enter a destination folder path.', 'warn');
+      targetInput.focus();
+      return;
+    }
+    if (destination === current) {
+      toast('The destination is already the active model folder.', 'warn');
+      return;
+    }
+    if (!confirm(
+      `Move all models from:\n  ${current}\n\nto:\n  ${destination}\n\n` +
+      'Files are copied first, the cache is repointed, then the old folder is emptied.'
+    )) return;
+
+    btn.disabled = true;
+    const originalLabel = btn.textContent;
+    btn.textContent = 'Migrating…';
+    setPill('Migrating…');
+    status.textContent = 'Starting migration…';
+
+    try {
+      const resp = await fetch('/v1/runtime/migrate-models', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ destination, move: true }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      const jobId = data.job_id;
+      if (!jobId) throw new Error('Server did not return a migration job id.');
+
+      status.textContent = 'Copying model files…';
+      const started = Date.now();
+      while (Date.now() - started < 6 * 60 * 60 * 1000) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        let job;
+        try {
+          const r = await fetch(`/v1/downloads/${encodeURIComponent(jobId)}`, {
+            headers: authHeaders(),
+          });
+          if (!r.ok) break;
+          job = await r.json();
+        } catch { break; }
+
+        if (job.progress != null) {
+          status.textContent = `${job.progress}% — ${job.message || 'Copying…'}`;
+        } else if (job.message) {
+          status.textContent = job.message;
+        }
+
+        if (job.status === 'completed') {
+          status.textContent = `✓ ${job.message || 'Migration complete.'}`;
+          setPill('Models moved', 'ok');
+          toast(`Models moved to ${destination}.`, 'success', 5000);
+          targetInput.value = '';
+          await loadSettings();
+          await loadModels();
+          return;
+        }
+        if (job.status === 'failed') {
+          throw new Error(job.message || job.error || 'Migration failed.');
+        }
+      }
+      throw new Error('Migration did not finish in time. Check server logs.');
+    } catch (error) {
+      setPill('Migration failed', 'err');
+      status.textContent = `✗ ${error.message}`;
+      toast(`Migration failed: ${error.message}`, 'error', 8000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = originalLabel;
+    }
+  }
+
+  // ---------- Left-rail page navigation (one panel at a time) ----------
+  function wirePages() {
+    const links = [...document.querySelectorAll('#settingsNav a')];
+    const sections = links
+      .map(a => document.getElementById(a.dataset.target))
+      .filter(Boolean);
+    if (!sections.length) return;
+
+    const linksByTarget = new Map(links.map(a => [a.dataset.target, a]));
+    const scrollMemory = new Map();
+    let currentId = null;
+
+    function defaultId() {
+      return sections[0].id;
+    }
+
+    function idFromHash() {
+      const raw = location.hash.replace(/^#/, '');
+      return linksByTarget.has(raw) ? raw : defaultId();
+    }
+
+    function showPage(id) {
+      const target = document.getElementById(id);
+      if (!target || id === currentId) return;
+
+      if (currentId) scrollMemory.set(currentId, window.scrollY);
+
+      sections.forEach(section => {
+        section.classList.toggle('page-active', section === target);
+      });
+      links.forEach(a => a.classList.toggle('active', a.dataset.target === id));
+      currentId = id;
+
+      window.scrollTo({ top: scrollMemory.get(id) ?? 0, behavior: 'auto' });
+      const heading = target.querySelector('h2');
+      if (heading) {
+        heading.setAttribute('tabindex', '-1');
+        heading.focus({ preventScroll: true });
+      }
+    }
+
+    function navigate(id) {
+      showPage(id);
+      if (location.hash.slice(1) !== id) history.replaceState(null, '', `#${id}`);
+    }
+
+    document.body.classList.add('pages-ready');
+
+    links.forEach(a => {
+      a.addEventListener('click', event => {
+        event.preventDefault();
+        const id = a.dataset.target;
+        if (document.getElementById(id)) navigate(id);
+      });
+    });
+
+    window.addEventListener('hashchange', () => showPage(idFromHash()));
+
+    showPage(idFromHash());
+    if (location.hash.slice(1) !== currentId) {
+      history.replaceState(null, '', `#${currentId}`);
+    }
+  }
+
+  // ---------- Wire events ----------
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    saveBtn.disabled = true;
+    setPill('Saving…');
+    try {
+      const response = await fetch('/v1/settings', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify(collectPayload()),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || `HTTP ${response.status}`);
+      }
+      fillForm(data);
+      setPill('Saved', 'ok');
+    } catch (error) {
+      setPill('Save failed', 'err');
+      toast(`Could not save settings: ${error.message}`, 'error', 6000);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  document.getElementById('reloadBtn').addEventListener('click', () => {
+    loadSettings();
+    loadModels();
+    loadNodePacks();
+  });
+  document.getElementById('migrateModelsBtn')?.addEventListener('click', runModelMigration);
+  document.getElementById('addModelBtn').addEventListener('click', addModel);
+  document.getElementById('addUserBtn')?.addEventListener('click', addUser);
+  document.getElementById('refreshModelsBtn').addEventListener('click', loadModels);
+  document.getElementById('installPackBtn').addEventListener('click', installPack);
+  document.getElementById('reloadNodesBtn').addEventListener('click', reloadNodesNow);
+  document.getElementById('refreshSubWfBtn')?.addEventListener('click', loadSubWorkflows);
+  newModelType.addEventListener('change', toggleHostedFields);
+
+  // ---------- Boot ----------
+  wirePages();
+  // Seed the adapter dropdown immediately so it is never empty, even if the
+  // admin-gated settings/models fetches fail (403/offline).
+  populateAdapterTypes([]);
+  loadSettings();
+  loadModels();
+  loadNodePacks();
+  loadSubWorkflows();
+})();
+</script>
+</body>
+</html>

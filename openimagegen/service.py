@@ -21,12 +21,13 @@ import torch
 from PIL import Image as PILImage
 from PIL.PngImagePlugin import PngInfo
 
-from .config import load_config
+from .artifact_signing import sign_url
+from .config import apply_hf_env, load_config, migrate_model_cache, save_config
 from .download_jobs import DownloadJobManager
 from .downloads import download_model
 from .hardware import hardware_profile, model_execution_hint
 from .image_processing import apply_image_operations
-from .jobs import InMemoryJobStore, JobStore
+from .jobs import create_job_store, JobStore
 from .gguf_catalog import GGUF_PRESETS, build_gguf_model_config
 from .models import get_registry
 from .schemas import ImageGenerationRequest, ImageToImageRequest, JobStatus
@@ -64,9 +65,23 @@ class ImageGenService:
             self.dtype = torch.bfloat16
         else:
             self.dtype = torch.float16
+            # Ampere+ (compute capability >= 8.0) supports bfloat16, which is
+            # faster and more numerically stable than float16 for FLUX-class
+            # models. Only nudge when the user kept the default; an explicit
+            # float16 choice is always honoured.
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                major, _minor = torch.cuda.get_device_capability(0)
+                if major >= 8:
+                    logger.info(
+                        "GPU supports bfloat16; setting dtype='bfloat16' in the "
+                        "Settings panel can be faster and more stable than float16."
+                    )
 
         self.output_folder = Path(self.settings.get("output_folder", "./outputs"))
         self.model_cache_dir = Path(self.settings.get("model_cache_dir", "./models"))
+        # Point every Hugging Face cache at our model dir *before* adapters
+        # touch huggingface_hub, so nothing lands on the OS drive.
+        apply_hf_env(self.model_cache_dir)
         self.file_retention_time: int = int(self.settings.get("file_retention_time", 3600))
         self.cleanup_interval_seconds: int = int(self.settings.get("cleanup_interval_seconds", 900))
 
@@ -83,7 +98,7 @@ class ImageGenService:
 
         self.pipelines: Dict[str, Any] = {}
         self.adapters: Dict[str, Any] = {}
-        self.jobs: JobStore = job_store or InMemoryJobStore()
+        self.jobs: JobStore = job_store or create_job_store(self.config, "generation")
         self._cancelled_jobs: set[str] = set()
         self.registry = get_registry()
         from .nodes import get_node_registry
@@ -192,13 +207,12 @@ class ImageGenService:
                     logger.info(f"Model '{model_key}' is not cached; downloading before loading...")
                     download_job = self.start_download([model_key])
                     download_id = download_job["job_id"]
-                    while True:
-                        current_download = self.download_jobs.get(download_id)
-                        if current_download is None:
-                            raise RuntimeError(f"Download job '{download_id}' disappeared.")
-                        if current_download["status"] not in {"pending", "running"}:
-                            break
-                        time.sleep(0.25)
+                    # Park this worker until the download job finishes instead
+                    # of busy-polling every 250 ms for the whole multi-GB fetch.
+                    self.download_jobs.wait(download_id)
+                    current_download = self.download_jobs.get(download_id)
+                    if current_download is None:
+                        raise RuntimeError(f"Download job '{download_id}' disappeared.")
                     downloaded = bool(
                         current_download.get("results", {}).get(model_key, False)
                     )
@@ -231,10 +245,29 @@ class ImageGenService:
             logger.error(f"Failed to load model '{model_key}': {e}", exc_info=True)
             return False
 
+
     def unload_model(self, model_key: str) -> bool:
-        """Unload a model pipeline from memory to free GPU/CPU resources."""
+        """Unload a model pipeline from memory to free GPU/CPU resources.
+
+        Refuses while a pending or processing job still targets this model so a
+        worker thread cannot lose its pipeline reference mid-generation.
+        """
         if model_key not in self.pipelines:
             return False
+
+        for job_id in self.jobs.list_ids():
+            job = self._get_job(job_id)
+            if job is None or job.status not in ("pending", "processing"):
+                continue
+            details = job.request_details
+            requested = getattr(details, "model_name", None) if details is not None else None
+            if not requested:
+                requested = self.default_model
+            if requested == model_key:
+                logger.warning(
+                    f"Refusing to unload model '{model_key}': job {job_id} is still {job.status}."
+                )
+                return False
 
         pipeline = self.pipelines.pop(model_key)
         self.adapters.pop(model_key, None)
@@ -246,6 +279,7 @@ class ImageGenService:
 
         logger.info(f"Unloaded model '{model_key}' from memory.")
         return True
+
 
     def execution_hint(self, model_key: str, model_info: Dict[str, Any]) -> Dict[str, Any]:
         """Estimate the best execution mode for this model on the server PC."""
@@ -317,7 +351,7 @@ class ImageGenService:
         from .schemas import ImageGenerationRequest, ImageToImageRequest
         from .workflow import execute_workflow
 
-        job = self.jobs.get(job_id)
+        job = self._get_job(job_id)
         if job is None or job.status == "cancelled":
             return
         job.status = "processing"
@@ -326,7 +360,7 @@ class ImageGenService:
         self._notify_job_update(job_id)
 
         def report(progress: int, message: str) -> None:
-            current = self.jobs.get(job_id)
+            current = self._get_job(job_id)
             if current is not None:
                 current.progress = max(0, min(95, progress))
                 current.message = message
@@ -339,7 +373,7 @@ class ImageGenService:
                 self._notify_job_update(job_id)
 
         def cancelled() -> bool:
-            current = self.jobs.get(job_id)
+            current = self._get_job(job_id)
             return job_id in self._cancelled_jobs or current is None or current.status == "cancelled"
 
         try:
@@ -349,7 +383,7 @@ class ImageGenService:
             if cancelled():
                 return
             if job_type == "result":
-                current = self.jobs.get(job_id)
+                current = self._get_job(job_id)
                 if current is not None:
                     current.status = "completed"
                     current.active_node_ids = []
@@ -367,7 +401,7 @@ class ImageGenService:
                     self._notify_job_update(job_id)
                 return
             request = ImageToImageRequest(**values) if job_type == "img2img" else ImageGenerationRequest(**values)
-            current = self.jobs.get(job_id)
+            current = self._get_job(job_id)
             if current is not None:
                 current.job_type = "img2img" if job_type == "img2img" else "text2img"
                 current.request_details = request
@@ -384,7 +418,7 @@ class ImageGenService:
                 self.generate_images(job_id, request, postprocess=postprocess)
         except Exception as error:
             logger.error(f"Workflow job {job_id} failed: {error}", exc_info=True)
-            current = self.jobs.get(job_id)
+            current = self._get_job(job_id)
             if current is not None and current.status != "cancelled":
                 current.status = "failed"
                 current.active_node_ids = []
@@ -409,7 +443,7 @@ class ImageGenService:
                 f"Unhandled error in generation worker for job {job_id}: {e}",
                 exc_info=True,
             )
-            job = self.jobs.get(job_id)
+            job = self._get_job(job_id)
             if job is not None and job.status not in {"completed", "failed", "cancelled"}:
                 job.status = "failed"
                 job.progress = 0
@@ -428,6 +462,102 @@ class ImageGenService:
     def active_jobs_for(self, owner: str) -> int:
         with self._user_lock:
             return self._active_per_user.get(owner, 0)
+
+    def set_model_cache_dir(self, new_dir: str) -> Path:
+        """Re-point the model cache at ``new_dir`` at runtime.
+
+        New downloads and cache lookups use the new directory immediately, and
+        the ``HF_*`` environment variables are refreshed so any future
+        subprocess (or a restart of this one) inherits them. ``huggingface_hub``
+        caches its ``constants`` on first import, so in the current process a
+        restart is the only way to fully apply a new cache dir to internal HF
+        code paths; our own download calls pass ``cache_dir`` explicitly and
+        therefore already use the new directory right away.
+        """
+        target = Path(new_dir).expanduser().resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        self.model_cache_dir = target
+        self.settings["model_cache_dir"] = str(new_dir)
+        self.config.setdefault("settings", {})["model_cache_dir"] = str(new_dir)
+        apply_hf_env(target)
+        return target
+
+    def set_output_folder(self, new_dir: str) -> Path:
+        """Re-point generated artifacts and uploads at ``new_dir`` at runtime."""
+        target = Path(new_dir).expanduser().resolve()
+        uploads = target / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        self.output_folder = target
+        self.uploads_folder = uploads
+        self.settings["output_folder"] = str(new_dir)
+        self.config.setdefault("settings", {})["output_folder"] = str(new_dir)
+        return target
+
+    def start_model_migration(
+        self, destination: str, move: bool = True,
+    ) -> Dict[str, Any]:
+        """Copy the model cache to ``destination`` and repoint every reference.
+
+        The migration runs as a background ``DownloadJobManager`` job so a
+        multi-GB copy does not block the HTTP response. On success we call
+        :meth:`set_model_cache_dir` (which refreshes every ``HF_*`` cache env
+        var) and persist the config, so the runtime, the next server process,
+        and any spawned subprocess all see the new location. On failure the
+        runtime state is left untouched, so the user can safely retry without
+        half-broken paths.
+        """
+        target = Path(destination).expanduser().resolve()
+        source = self.model_cache_dir.resolve()
+        if target == source:
+            raise ValueError(
+                f"Destination '{target}' is already the model cache directory."
+            )
+
+        def worker(report: Callable[[Optional[int], str], None]) -> Dict[str, Any]:
+            try:
+                report(0, f"Scanning {source}…")
+
+                def progress_cb(percent: int, done: int) -> None:
+                    report(percent, f"Copying files… {done} done ({percent}%)")
+
+                stats = migrate_model_cache(
+                    source, target, move=move, progress_callback=progress_cb,
+                )
+            except Exception as error:
+                logger.error(f"Model migration failed: {error}", exc_info=True)
+                return {"__message__": f"Migration failed: {error}"}
+
+            if stats["failed"] > 0:
+                return {
+                    "__message__": (
+                        f"{stats['failed']} file(s) could not be copied; "
+                        "config was NOT updated so you can retry safely."
+                    ),
+                }
+
+            report(99, f"Repointing model cache to {target}…")
+            try:
+                self.set_model_cache_dir(str(target))
+                save_config(self.config)
+            except Exception as error:
+                logger.error(
+                    f"Files copied but config update failed: {error}", exc_info=True,
+                )
+                return {
+                    "__message__": f"Copy succeeded but config update failed: {error}",
+                }
+
+            return {
+                "migrated_to": str(target),
+                "__message__": f"Moved {stats['copied']} file(s) to {target}.",
+            }
+
+        return self.download_jobs.submit(
+            label=f"Move models → {target}",
+            model_keys=[str(target)],
+            worker=worker,
+        )
+
 
     def shutdown(self) -> None:
         """Stop accepting generation and download work."""
@@ -451,9 +581,13 @@ class ImageGenService:
         label = ", ".join(model_keys)
         return self.download_jobs.submit(label, model_keys, worker)
 
+    def _get_job(self, job_id: str) -> Optional[JobStatus]:
+        """Fetch a job from the active store, or ``None`` if it does not exist."""
+        return self.jobs.get(job_id)
+
     def cancel_job(self, job_id: str) -> bool:
         """Mark a job as cancelled. Returns True if the job was found and is cancellable."""
-        job = self.jobs.get(job_id)
+        job = self._get_job(job_id)
         if job is None:
             return False
         if job.status in ("completed", "failed", "cancelled"):
@@ -515,12 +649,14 @@ class ImageGenService:
 
                     overrides = {k: v for k, v in info.items() if k not in ("name", "type")}
                     download_callback = _make_callback(key)
+                    error_box: List[str] = []
                     success = download_model(
                         model_name=name,
                         model_type=mtype,
                         cache_dir=str(self.model_cache_dir),
                         config_overrides=overrides,
                         progress_callback=download_callback,
+                        on_error=error_box.append,
                     )
 
                     self.download_status[key] = "completed" if success else "failed"
@@ -530,14 +666,11 @@ class ImageGenService:
                     }
                     results[key] = success
                     if progress_callback:
-                        error_detail = "Download failed; check server logs."
-                        if not success:
-                            # The adapter's own error is logged above; preserve a useful
-                            # repository-specific message in the persistent job.
-                            error_detail = (
-                                f"Could not download {name}. If it is gated, accept its license "
-                                "and configure HF_TOKEN. See the server log for the exact error."
-                            )
+                        error_detail = (
+                            error_box[0]
+                            if error_box
+                            else "Download failed; check server logs."
+                        )
                         progress_callback(
                             key,
                             100 if success else None,
@@ -713,7 +846,7 @@ class ImageGenService:
                 return
             last_update[0] = now
             progress = min(int(((step + 1) / total_steps) * 100), 100)
-            job = self.jobs.get(job_id)
+            job = self._get_job(job_id)
             if job is not None and job.progress != progress:
                 job.progress = progress
                 job.message = f"Denoising… step {step + 1}/{total_steps}"
@@ -728,11 +861,25 @@ class ImageGenService:
 
         return callback
 
+
     def _notify_job_update(self, job_id: str) -> None:
-        """Send current job status to connected WebSocket clients."""
-        job = self.jobs.get(job_id)
-        if job is not None:
-            self.ws_manager.notify_sync(job_id, job.model_dump())
+        """Send current job status to connected WebSocket clients.
+
+        Artifact URLs in the payload are re-signed on every notification (the
+        job record stores raw paths) so an expired link does not leak through
+        the WebSocket stream. ``sign_url`` is idempotent and leaves paths that
+        already carry a signature untouched.
+        """
+        job = self._get_job(job_id)
+        if job is None:
+            return
+        payload = job.model_dump()
+        if payload.get("image_urls"):
+            payload["image_urls"] = [
+                sign_url(self.config, url) for url in payload["image_urls"] if url
+            ]
+        self.ws_manager.notify_sync(job_id, payload)
+
 
     def save_upload(self, image: Any, image_id: str) -> Path:
         """Save an uploaded image to the uploads folder."""
@@ -761,6 +908,61 @@ class ImageGenService:
         """Return the path to an uploaded image, or None if not found."""
         filepath = self.uploads_folder / f"{image_id}.png"
         return filepath if filepath.exists() else None
+
+    def _load_controlnet_request(
+        self, request: Any, adapter: Any, model_key: str
+    ) -> Optional[PILImage.Image]:
+        """Load the ControlNet conditioning image for a request.
+
+        Returns ``None`` when the request does not ask for ControlNet. Raises a
+        descriptive error if the request asks for ControlNet but the adapter
+        cannot honor it, the model id is missing, or the uploaded image is
+        missing/unreadable.
+        """
+        image_id = getattr(request, "controlnet_image_id", None)
+        if not image_id:
+            return None
+        if not adapter.supports_controlnet():
+            raise ValueError(
+                f"Model '{model_key}' ({adapter.type_name}) does not support ControlNet."
+            )
+        model = getattr(request, "controlnet_model", None)
+        if not model:
+            raise ValueError(
+                "controlnet_model is required when controlnet_image_id is provided."
+            )
+        path = self.get_upload_path(image_id)
+        if path is None:
+            raise FileNotFoundError(
+                f"ControlNet image '{image_id}' not found. Upload it first."
+            )
+        try:
+            return PILImage.open(path).convert("RGB")
+        except Exception as error:
+            raise ValueError(
+                f"Could not open ControlNet image '{image_id}': {error}"
+            ) from error
+
+    @staticmethod
+    def _controlnet_adapter_kwargs(
+        request: Any, image: Optional[PILImage.Image]
+    ) -> Dict[str, Any]:
+        """Build the kwargs passed to ``adapter.generate``/``generate_img2img``."""
+        if image is None:
+            return {}
+        return {
+            "controlnet_image": image,
+            "controlnet_model": getattr(request, "controlnet_model", None),
+            "controlnet_conditioning_scale": float(
+                getattr(request, "controlnet_conditioning_scale", 1.0)
+            ),
+            "controlnet_guidance_start": float(
+                getattr(request, "controlnet_guidance_start", 0.0)
+            ),
+            "controlnet_guidance_end": float(
+                getattr(request, "controlnet_guidance_end", 1.0)
+            ),
+        }
 
     def _embed_png_metadata(self, img: Any, filepath: Path, request: Any, model_key: str, seed: Any, steps: int, cfg: float) -> None:
         """Save a PIL image with embedded generation parameters as PNG text chunks."""
@@ -803,7 +1005,7 @@ class ImageGenService:
         postprocess: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Execute text-to-image generation in a background task."""
-        job = self.jobs.get(job_id)
+        job = self._get_job(job_id)
         if job is None:
             logger.error(f"Job {job_id} missing from store at generation start.")
             return
@@ -849,7 +1051,7 @@ class ImageGenService:
             self._notify_job_update(job_id)
             return
 
-        current_job = self.jobs.get(job_id)
+        current_job = self._get_job(job_id)
         if current_job is not None and current_job.status == "cancelled":
             logger.info(f"Job {job_id} was cancelled during model loading.")
             return
@@ -857,6 +1059,17 @@ class ImageGenService:
         adapter = self.adapters[model_key]
         self.model_last_used[model_key] = time.time()
         self._configure_scheduler(pipeline, getattr(request, "sampler", None))
+
+        controlnet_image = None
+        try:
+            controlnet_image = self._load_controlnet_request(request, adapter, model_key)
+        except Exception as error:
+            job.status = "failed"
+            job.message = f"ControlNet setup failed: {error}"
+            self.jobs.update(job)
+            self._notify_job_update(job_id)
+            return
+
         adapter_defaults = adapter.get_default_params()
         merged_defaults = {**self.generation_defaults, **adapter_defaults}
 
@@ -912,6 +1125,7 @@ class ImageGenService:
                     generator=generator,
                     callback=callback,
                     callback_steps=1,
+                    **self._controlnet_adapter_kwargs(request, controlnet_image),
                 )
 
             if postprocess:
@@ -967,7 +1181,7 @@ class ImageGenService:
         postprocess: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Execute image-to-image generation in a background task."""
-        job = self.jobs.get(job_id)
+        job = self._get_job(job_id)
         if job is None:
             logger.error(f"Job {job_id} missing from store at img2img start.")
             return
@@ -1037,7 +1251,7 @@ class ImageGenService:
             self._notify_job_update(job_id)
             return
 
-        current_job = self.jobs.get(job_id)
+        current_job = self._get_job(job_id)
         if current_job is not None and current_job.status == "cancelled":
             logger.info(f"Job {job_id} was cancelled during model loading.")
             return
@@ -1057,6 +1271,16 @@ class ImageGenService:
             return
 
         self.model_last_used[model_key] = time.time()
+
+        controlnet_image = None
+        try:
+            controlnet_image = self._load_controlnet_request(request, adapter, model_key)
+        except Exception as error:
+            job.status = "failed"
+            job.message = f"ControlNet setup failed: {error}"
+            self.jobs.update(job)
+            self._notify_job_update(job_id)
+            return
 
         adapter_defaults = adapter.get_default_params()
         merged_defaults = {**self.generation_defaults, **adapter_defaults}
@@ -1117,6 +1341,7 @@ class ImageGenService:
                     generator=generator,
                     callback=callback,
                     callback_steps=1,
+                    **self._controlnet_adapter_kwargs(request, controlnet_image),
                 )
 
             elapsed = time.time() - start
@@ -1169,7 +1394,7 @@ class ImageGenService:
         postprocess: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Execute inpainting using a supplied init image + mask pair."""
-        job = self.jobs.get(job_id)
+        job = self._get_job(job_id)
         if job is None:
             logger.error(f"Job {job_id} missing from store at inpainting start.")
             return
@@ -1226,7 +1451,7 @@ class ImageGenService:
         postprocess: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Compose an enlarged canvas and regenerate only the newly added area."""
-        job = self.jobs.get(job_id)
+        job = self._get_job(job_id)
         if job is None:
             logger.error(f"Job {job_id} missing from store at outpainting start.")
             return
@@ -1303,7 +1528,7 @@ class ImageGenService:
         share progress, cancellation, metadata, and error handling. Keeping the
         shared logic here avoids two near-identical code paths drifting apart.
         """
-        job = self.jobs.get(job_id)
+        job = self._get_job(job_id)
         if job is None:
             return
 
@@ -1336,7 +1561,7 @@ class ImageGenService:
             self._notify_job_update(job_id)
             return
 
-        current = self.jobs.get(job_id)
+        current = self._get_job(job_id)
         if current is None or current.status == "cancelled":
             return
 
@@ -1467,7 +1692,7 @@ class ImageGenService:
         now = time.time()
         active_grace_seconds = min(self.file_retention_time, 300)
         for job_id in expired_ids:
-            job = self.jobs.get(job_id)
+            job = self._get_job(job_id)
             if (
                 job is not None
                 and job.status in {"pending", "processing"}

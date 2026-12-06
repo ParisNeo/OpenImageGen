@@ -7,6 +7,7 @@ from openimagegen.models import get_registry
 from openimagegen.models.pixart import PixArtSigmaAdapter
 from openimagegen.models.sana import SanaAdapter
 from openimagegen.models.stable_diffusion_3 import StableDiffusion3Adapter
+from openimagegen.models.flux import _invoke_pipeline
 from openimagegen.models.qwen_image import QwenImageEditAdapter, QwenImageLayeredAdapter
 
 
@@ -70,3 +71,48 @@ def test_sana_forwards_generation_parameters():
     assert "negative_prompt" not in kwargs
     assert "height" not in kwargs
     assert "width" not in kwargs
+
+
+class _ModernFluxPipeline:
+    """Mimics current diffusers: no legacy ``callback``, only ``callback_on_step_end``."""
+
+    def __init__(self) -> None:
+        self.images = ["image"]
+        self.callback_seen = False
+
+    def __call__(
+        self,
+        prompt,
+        num_inference_steps=4,
+        guidance_scale=0.0,
+        num_images_per_prompt=1,
+        generator=None,
+        height=None,
+        width=None,
+        callback_on_step_end=None,
+    ):
+        if callback_on_step_end is not None:
+            self.callback_seen = True
+            callback_on_step_end(self, 0, 0, {"latents": None})
+        return self
+
+
+def test_flux_translates_legacy_callback_and_drops_unexpected_kwargs():
+    """Modern FluxPipeline rejects ``callback``; the helper must bridge it."""
+    steps_seen: list[int] = []
+    pipeline = _ModernFluxPipeline()
+
+    result = _invoke_pipeline(
+        pipeline,
+        {
+            "prompt": "a lighthouse",
+            "num_inference_steps": 4,
+            "callback": lambda step, ts, latents: steps_seen.append(step),
+            "callback_steps": 1,
+        },
+        callback=lambda step, ts, latents: steps_seen.append(step),
+    )
+
+    assert result == ["image"]
+    assert pipeline.callback_seen is True
+    assert steps_seen == [0]

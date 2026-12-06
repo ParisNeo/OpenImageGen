@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import secrets
 import threading
@@ -25,10 +26,22 @@ class UserContext:
 @dataclass(frozen=True)
 class _UserRecord:
     user_id: str
-    api_key: str
+    key_hash: str
+    key_hint: str
     is_admin: bool
     max_concurrent_jobs: int
     quota_per_hour: int
+
+
+def _hash_key(api_key: str) -> str:
+    """Return a stable SHA-256 digest of an API key.
+
+    API keys are high-entropy random tokens (``secrets.token_urlsafe(32)``),
+    so a fast hash is sufficient: offline brute force on 256 bits of entropy is
+    infeasible. Hashing means the plaintext key never has to be persisted or
+    retained in memory after creation.
+    """
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
 
 class _QuotaWindow:
     def __init__(self, limit: int, window_seconds: int = 3600) -> None:
@@ -60,12 +73,21 @@ class AuthManager:
         auth = config.get("auth", {})
         records: Dict[str, _UserRecord] = {}
         for user_id, settings in (auth.get("users", {}) or {}).items():
-            key = settings.get("api_key", "")
-            if not key:
+            key_hash = settings.get("api_key_hash", "")
+            key_hint = settings.get("key_hint", "")
+            legacy_key = settings.get("api_key", "")
+            if not key_hash and legacy_key:
+                key_hash = _hash_key(legacy_key)
+                key_hint = "****" + legacy_key[-4:]
+                settings["api_key_hash"] = key_hash
+                settings["key_hint"] = key_hint
+                settings.pop("api_key", None)
+            if not key_hash:
                 continue
             records[user_id] = _UserRecord(
                 user_id=user_id,
-                api_key=key,
+                key_hash=key_hash,
+                key_hint=key_hint or "****",
                 is_admin=bool(settings.get("is_admin", False)),
                 max_concurrent_jobs=max(1, int(settings.get("max_concurrent_jobs", 2))),
                 quota_per_hour=max(1, int(settings.get("quota_per_hour", 200))),
@@ -74,6 +96,7 @@ class AuthManager:
             self.config = config
             self.enabled = bool(auth.get("enabled", False))
             self.allow_anonymous = bool(auth.get("allow_anonymous", True))
+            self.anonymous_is_admin = bool(auth.get("anonymous_is_admin", True))
             self.records = records
             self.quotas = {
                 user_id: self.quotas.get(user_id) or _QuotaWindow(record.quota_per_hour)
@@ -93,16 +116,17 @@ class AuthManager:
                 "is_admin": record.is_admin,
                 "max_concurrent_jobs": record.max_concurrent_jobs,
                 "quota_per_hour": record.quota_per_hour,
-                "key_hint": f"••••{record.api_key[-4:]}",
+                "key_hint": record.key_hint,
             } for record in self.records.values()]
 
     def resolve(self, api_key: Optional[str]) -> UserContext:
         with self.lock:
             if not self.enabled:
-                return UserContext("anonymous", True)
+                return UserContext("anonymous", self.anonymous_is_admin)
             if api_key:
+                candidate = _hash_key(api_key)
                 for record in self.records.values():
-                    if hmac.compare_digest(record.api_key, api_key):
+                    if hmac.compare_digest(record.key_hash, candidate):
                         return UserContext(record.user_id, record.is_admin)
                 raise HTTPException(status_code=401, detail="Invalid API key.")
             if self.allow_anonymous:
@@ -121,7 +145,8 @@ class AuthManager:
                 raise ValueError("User already exists or is reserved.")
             api_key = "oig_" + secrets.token_urlsafe(32)
             self.config.setdefault("auth", {}).setdefault("users", {})[user_id] = {
-                "api_key": api_key,
+                "api_key_hash": _hash_key(api_key),
+                "key_hint": f"••••{api_key[-4:]}",
                 "is_admin": is_admin,
                 "max_concurrent_jobs": max_concurrent_jobs,
                 "quota_per_hour": quota_per_hour,
@@ -134,7 +159,10 @@ class AuthManager:
             if user_id not in self.records:
                 raise KeyError(user_id)
             api_key = "oig_" + secrets.token_urlsafe(32)
-            self.config["auth"]["users"][user_id]["api_key"] = api_key
+            entry = self.config["auth"]["users"][user_id]
+            entry["api_key_hash"] = _hash_key(api_key)
+            entry["key_hint"] = f"••••{api_key[-4:]}"
+            entry.pop("api_key", None)
             self.reload(self.config)
             return api_key
 

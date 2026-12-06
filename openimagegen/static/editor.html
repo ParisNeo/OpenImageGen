@@ -1,0 +1,713 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Studio · OpenImageGen</title>
+<style>
+:root{
+  --bg-root:#0a0d12;--bg-secondary:#0f141b;--bg-tertiary:#151c25;--bg-input:#0b1017;
+  --panel:#11161e;--panel-2:#161d27;--panel-3:#1d2836;
+  --border:#232d3a;--border-strong:#33414f;
+  --text-primary:#eef3fa;--text-secondary:#9aa8ba;--text-tertiary:#5d6c7e;
+  --accent:#10b981;--accent-2:#06b6d4;--accent-soft:#0c3a2c;--accent-glow:#10b98155;
+  --danger:#ef4444;--warn:#f59e0b;
+  --shadow:0 18px 50px #000b;--shadow-sm:0 4px 14px #0008;
+  --rail-w:60px;--insp-w:300px;--menu-h:42px;--options-h:46px;
+  font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg-root);color:var(--text-primary);overflow:hidden;user-select:none;font-size:13px}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+input,select,textarea{font:inherit;color:inherit;background:var(--bg-input);border:1px solid var(--border);border-radius:7px;padding:7px 9px;outline:none;user-select:text}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+select{cursor:pointer}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:6px}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ============ TOP MENU ============ */
+#menubar{height:var(--menu-h);display:flex;align-items:center;gap:2px;padding:0 10px;background:linear-gradient(180deg,#141b25,#0f151d);border-bottom:1px solid var(--border);position:relative;z-index:40}
+.brand{display:flex;align-items:center;gap:9px;font-weight:800;font-size:13px;margin-right:12px;white-space:nowrap}
+.brand .dot{width:13px;height:13px;border-radius:50%;background:radial-gradient(circle at 30% 30%,var(--accent),var(--accent-2));box-shadow:0 0 12px var(--accent)}
+.menu-item{position:relative}
+.menu-item>button{padding:6px 10px;border-radius:6px;font-size:12.5px;color:var(--text-secondary);font-weight:600}
+.menu-item>button:hover,.menu-item.open>button{background:var(--panel-3);color:var(--text-primary)}
+.menu-dropdown{position:absolute;top:100%;left:0;margin-top:6px;min-width:215px;background:var(--panel-2);border:1px solid var(--border-strong);border-radius:10px;box-shadow:var(--shadow);padding:6px;display:none;z-index:60}
+.menu-item.open .menu-dropdown{display:block}
+.menu-dropdown button{display:flex;align-items:center;justify-content:space-between;width:100%;padding:8px 10px;border-radius:6px;font-size:12.5px;color:var(--text-secondary);text-align:left}
+.menu-dropdown button:hover{background:var(--accent-soft);color:var(--accent)}
+.menu-dropdown .kbd{font-size:10.5px;color:var(--text-tertiary);font-family:monospace}
+.menu-dropdown .sep{height:1px;background:var(--border);margin:5px 4px}
+#menubar .spacer{flex:1}
+.doc-title{font-size:12px;color:var(--text-tertiary);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 8px}
+.status-pill{font-size:11px;padding:5px 11px;border-radius:20px;background:var(--panel-3);border:1px solid var(--border);color:var(--text-secondary);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.status-pill.busy{color:var(--accent);border-color:var(--accent)}
+.iconbtn{width:30px;height:30px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:15px;color:var(--text-secondary)}
+.iconbtn:hover{background:var(--panel-3);color:var(--text-primary)}
+.topbtn{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:7px;background:var(--panel-3);border:1px solid var(--border);font-size:12px;font-weight:650;color:var(--text-secondary);transition:.15s}
+.topbtn:hover{border-color:var(--border-strong);color:var(--text-primary)}
+.topbtn.primary{background:linear-gradient(135deg,var(--accent),var(--accent-2));border-color:transparent;color:#04150f;font-weight:750}
+.topbtn.primary:hover:not(:disabled){filter:brightness(1.08)}
+.topbtn.primary:disabled{opacity:.45;cursor:not-allowed;filter:none}
+
+/* ============ OPTIONS BAR ============ */
+#optionsbar{height:var(--options-h);display:flex;align-items:center;gap:14px;padding:0 14px;background:var(--bg-secondary);border-bottom:1px solid var(--border);position:relative;z-index:30;overflow-x:auto;overflow-y:hidden}
+.opt-group{display:flex;align-items:center;gap:7px;white-space:nowrap}
+.opt-label{font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-tertiary);font-weight:750}
+.opt-sep{width:1px;height:22px;background:var(--border);flex:none}
+#optionsbar input[type=range]{width:92px;accent-color:var(--accent)}
+.opt-val{font-size:11px;color:var(--text-secondary);min-width:40px;text-align:right;font-variant-numeric:tabular-nums}
+.opt-num{width:56px;text-align:center;padding:4px 6px}
+.opt-tool-name{font-weight:750;font-size:12.5px;color:var(--accent);min-width:74px}
+.oig-chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer}
+.oig-chk input{width:15px;height:15px;accent-color:var(--accent)}
+
+/* ============ WORKSPACE ============ */
+#workspace{display:flex;height:calc(100vh - var(--menu-h) - var(--options-h))}
+
+/* Tool rail */
+#toolrail{width:var(--rail-w);background:var(--bg-secondary);border-right:1px solid var(--border);display:flex;flex-direction:column;align-items:center;padding:8px 0;gap:2px;overflow-y:auto;flex:none}
+.tool-group-label{font-size:8px;text-transform:uppercase;letter-spacing:.6px;color:var(--text-tertiary);font-weight:750;margin:8px 0 3px}
+.tool{width:46px;height:42px;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;font-size:18px;color:var(--text-secondary);border:1px solid transparent;transition:.12s;position:relative}
+.tool small{font-size:7.5px;color:var(--text-tertiary);max-width:44px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tool:hover{background:var(--panel-3);color:var(--text-primary)}
+.tool.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.tool.active small{color:var(--accent)}
+.tool-sep{width:28px;height:1px;background:var(--border);margin:5px 0}
+
+/* Canvas area */
+#stage-wrap{flex:1;position:relative;overflow:hidden;background:radial-gradient(circle at 50% 40%,#10161f,#080b10);min-width:0}
+#stage-wrap::before{content:"";position:absolute;inset:0;background-image:radial-gradient(#ffffff08 1px,transparent 1px);background-size:22px 22px;pointer-events:none}
+#stage{position:absolute;box-shadow:0 18px 55px #000d;border-radius:2px;outline:1px solid #0008}
+#stage canvas{display:block;position:absolute;top:0;left:0}
+#checker{position:absolute;inset:0;background-image:
+  linear-gradient(45deg,#2a323d 25%,transparent 25%),
+  linear-gradient(-45deg,#2a323d 25%,transparent 25%),
+  linear-gradient(45deg,transparent 75%,#2a323d 75%),
+  linear-gradient(-45deg,transparent 75%,#2a323d 75%);
+  background-size:18px 18px;background-position:0 0,0 9px,9px -9px,-9px 0}
+#view{position:absolute;inset:0;touch-action:none;cursor:crosshair}
+
+#contextbar{position:absolute;left:50%;top:14px;transform:translateX(-50%);z-index:20;display:flex;align-items:center;gap:10px;padding:7px 14px;background:var(--panel-2);border:1px solid var(--border-strong);border-radius:11px;box-shadow:var(--shadow);font-size:12px;max-width:92%}
+#contextbar[hidden]{display:none}
+#contextbar .cb-sep{width:1px;height:20px;background:var(--border)}
+#contextbar input[type=color]{width:28px;height:28px;padding:0;border:1px solid var(--border-strong);border-radius:6px;background:none;cursor:pointer}
+#contextbar .num2{width:54px;padding:4px 6px;text-align:center}
+
+#zoombar{position:absolute;right:16px;bottom:16px;z-index:20;display:flex;align-items:center;gap:3px;padding:5px;background:var(--panel-2);border:1px solid var(--border-strong);border-radius:9px;box-shadow:var(--shadow)}
+#zoombar button{width:32px;height:32px;border-radius:6px;font-size:15px;color:var(--text-secondary)}
+#zoombar button:hover{background:var(--panel-3);color:var(--text-primary)}
+#zoomlabel{font-size:11.5px;min-width:46px;text-align:center;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+
+/* Empty state — the "create" surface */
+#empty-state{position:absolute;inset:0;z-index:15;display:flex;align-items:center;justify-content:center;padding:24px;pointer-events:none}
+#empty-state.hidden{display:none}
+
+/* Landing mode: until a document exists the entire editor chrome is hidden so a
+   fresh visit opens as a clean launcher. #stage keeps its geometry (visibility,
+   not display) so canvas measurements stay valid before the first fit. */
+body.landing #menubar,
+body.landing #optionsbar,
+body.landing #toolrail,
+body.landing #inspector,
+body.landing #zoombar,
+body.landing #contextbar{display:none}
+body.landing #stage{visibility:hidden}
+body.landing #workspace{height:100vh}
+body.landing #stage-wrap{background:radial-gradient(circle at 50% 40%,#0d131b,#070a0e)}
+.empty-card{pointer-events:auto;width:min(680px,100%);text-align:center}
+.empty-eyebrow{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent);font-weight:750;margin-bottom:10px}
+.empty-card h1{font-size:26px;font-weight:800;letter-spacing:-.02em;margin-bottom:8px}
+.empty-card p{color:var(--text-secondary);font-size:13.5px;line-height:1.6;margin-bottom:26px}
+.create-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:22px}
+@media (max-width:760px){.create-grid{grid-template-columns:repeat(2,1fr)}}
+.create-card{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:16px;border-radius:13px;background:var(--panel-2);border:1px solid var(--border);text-align:left;transition:.15s;cursor:pointer}
+.create-card:hover{border-color:var(--accent);background:var(--panel-3);transform:translateY(-2px);box-shadow:0 10px 26px #0007}
+.create-card .cc-icon{display:inline-flex;align-items:center;justify-content:center;color:var(--accent);line-height:1}
+.create-card .cc-title{font-size:13px;font-weight:700;color:var(--text-primary)}
+.create-card .cc-desc{font-size:11px;color:var(--text-tertiary);line-height:1.4}
+.empty-hint{font-size:11.5px;color:var(--text-tertiary)}
+.empty-hint kbd{background:var(--panel-3);border:1px solid var(--border);border-radius:4px;padding:1px 6px;font-family:monospace;font-size:10.5px}
+
+/* ============ RIGHT INSPECTOR ============ */
+#inspector{width:var(--insp-w);background:var(--panel);border-left:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden;flex:none}
+#inspTabs{display:flex;gap:2px;padding:8px 10px 0;border-bottom:1px solid var(--border)}
+.insp-tab{padding:8px 12px;border-radius:8px 8px 0 0;font-size:12px;font-weight:650;color:var(--text-tertiary);border-bottom:2px solid transparent}
+.insp-tab:hover{color:var(--text-secondary)}
+.insp-tab.active{color:var(--accent);border-bottom-color:var(--accent);background:var(--panel-2)}
+#inspBody{flex:1;overflow-y:auto;display:flex;flex-direction:column}
+.insp-pane{display:none;flex-direction:column}
+.insp-pane.active{display:flex}
+.panel-section{border-bottom:1px solid var(--border);padding:13px}
+.panel-section h3{font-size:10.5px;text-transform:uppercase;letter-spacing:.7px;color:var(--text-tertiary);font-weight:750;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between}
+.badge{font-size:9.5px;padding:2px 7px;border-radius:20px;background:var(--panel-3);color:var(--text-tertiary);letter-spacing:0;font-weight:600}
+
+.field{display:flex;flex-direction:column;gap:5px;margin-bottom:11px}
+.field:last-child{margin-bottom:0}
+.field label{font-size:11px;color:var(--text-secondary);font-weight:600}
+.field .row{display:flex;gap:6px;align-items:center}
+.field .row input[type=range]{flex:1;accent-color:var(--accent)}
+.field .val{font-size:11px;color:var(--text-tertiary);min-width:38px;text-align:right;font-variant-numeric:tabular-nums}
+
+/* color */
+.color-hero{display:flex;gap:12px;align-items:center;margin-bottom:12px}
+.color-chip-wrap{position:relative;width:60px;height:60px;flex:none}
+.color-chip{position:absolute;width:44px;height:44px;border-radius:9px;border:2px solid var(--border-strong);cursor:pointer;box-shadow:var(--shadow-sm)}
+#colorFg{top:0;left:0;z-index:2}
+#colorBg{bottom:0;right:0}
+#palette{display:grid;grid-template-columns:repeat(8,1fr);gap:5px}
+.swatch{aspect-ratio:1;border-radius:5px;border:1px solid #0005;cursor:pointer;transition:transform .08s}
+.swatch:hover{transform:scale(1.15);z-index:2;box-shadow:0 0 0 2px var(--accent)}
+
+/* AI */
+#genpanel textarea{min-height:70px;resize:vertical;font-size:12px;line-height:1.4;width:100%}
+#genModel{width:100%;margin-bottom:7px}
+#genMode{width:100%;margin-top:7px}
+#genbtn{width:100%;padding:10px;font-size:12.5px;font-weight:750;margin-top:10px}
+.progress-wrap{height:6px;background:var(--bg-input);border-radius:4px;overflow:hidden;display:none;margin-top:8px}
+.progress-wrap.on{display:block}
+.progress-fill{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent-2));transition:width .3s}
+
+/* layers */
+#layersList{display:flex;flex-direction:column;gap:5px;padding:10px;overflow-y:auto;flex:1;min-height:80px}
+.layer{display:flex;align-items:center;gap:9px;padding:8px;border-radius:9px;background:var(--panel-2);border:1px solid var(--border);cursor:pointer;transition:.1s}
+.layer.active{border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent)}
+.layer:hover{border-color:var(--border-strong)}
+.layer.dragging{opacity:.4}
+.layer.drag-over{border-color:var(--accent-2);border-style:dashed}
+.layer-thumb{width:42px;height:42px;border-radius:6px;flex-shrink:0;object-fit:cover;border:1px solid var(--border);background:repeating-conic-gradient(#2a323d 0% 25%,#1a212b 0% 50%) 50%/10px 10px}
+.layer-info{flex:1;min-width:0}
+.layer-name{font-size:12.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.layer-meta{font-size:10.5px;color:var(--text-tertiary);margin-top:1px}
+.layer-actions{display:flex;gap:2px;opacity:.5}
+.layer:hover .layer-actions,.layer.active .layer-actions{opacity:1}
+.layer-actions button{width:26px;height:26px;border-radius:6px;font-size:13px;color:var(--text-secondary);display:flex;align-items:center;justify-content:center}
+.layer-actions button:hover{background:var(--bg-input);color:var(--text-primary)}
+.layer-actions button.on{color:var(--accent)}
+.layer.locked .layer-name::after{content:" 🔒";font-size:9px}
+#layerProps{padding:13px;border-top:1px solid var(--border)}
+#layerBar{display:flex;gap:4px;padding:8px 10px;border-top:1px solid var(--border);background:var(--bg-secondary)}
+#layerBar button{flex:1;height:32px;border-radius:6px;background:var(--panel-3);border:1px solid var(--border);font-size:14px;color:var(--text-secondary)}
+#layerBar button:hover{border-color:var(--border-strong);color:var(--text-primary)}
+
+button.mini{padding:7px 10px;border-radius:7px;background:var(--panel-3);border:1px solid var(--border);font-size:11.5px;font-weight:650;color:var(--text-secondary);display:inline-flex;align-items:center;justify-content:center;gap:4px}
+button.mini:hover{border-color:var(--border-strong);color:var(--text-primary)}
+button.mini.accent{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.btn-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.btn-grid.four{grid-template-columns:repeat(4,1fr)}
+
+#historyList{display:flex;flex-direction:column;gap:2px;max-height:130px;overflow-y:auto;font-size:11px;padding:8px 13px}
+.history-row{padding:4px 8px;border-radius:4px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.history-row:hover{background:var(--panel-3)}
+.history-row.empty{color:var(--text-tertiary);font-style:italic}
+
+/* toast */
+#toasts{position:fixed;top:calc(var(--menu-h) + var(--options-h) + 12px);right:16px;z-index:300;display:flex;flex-direction:column;gap:8px;max-width:340px}
+.toast{padding:11px 14px;border-radius:9px;background:var(--panel-2);border:1px solid var(--border-strong);box-shadow:var(--shadow);font-size:12px;line-height:1.4;border-left:3px solid var(--accent);animation:slidein .2s ease}
+.toast.err{border-left-color:var(--danger)}
+.toast.warn{border-left-color:var(--warn)}
+@keyframes slidein{from{opacity:0;transform:translateX(20px)}to{opacity:1;transform:none}}
+
+/* modal */
+.modal-overlay{position:fixed;inset:0;z-index:250;display:flex;align-items:center;justify-content:center;padding:24px;background:#000c;backdrop-filter:blur(5px)}
+.modal-overlay[hidden]{display:none}
+.modal{width:min(520px,100%);max-height:88vh;overflow:auto;background:var(--bg-secondary);border:1px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow)}
+.modal header{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--border)}
+.modal header h2{font-size:16px}
+.modal .mbody{padding:20px}
+.modal-close{font-size:22px;color:var(--text-secondary);border:0;background:none}
+.hint{font-size:11px;color:var(--text-tertiary);line-height:1.5;margin-top:7px}
+
+@media (max-width:1180px){:root{--insp-w:270px}}
+@media (max-width:940px){#inspector{width:240px}}
+
+/* ---- Interactive text tool overlay ---- */
+.text-editor{position:fixed;z-index:200;display:flex;flex-direction:column;gap:6px;pointer-events:none}
+.text-editor[hidden]{display:none}
+.text-editor .te-box{position:relative;min-width:20px;min-height:20px;outline:1.5px dashed var(--accent);border-radius:3px;background:rgba(16,185,129,.04);pointer-events:auto}
+.text-editor .te-grip{position:absolute;left:0;top:-19px;height:16px;width:100%;display:flex;align-items:center;justify-content:center;gap:2px;font-size:8px;letter-spacing:2px;color:var(--accent);background:rgba(16,185,129,.16);border-radius:3px 3px 0 0;cursor:move;user-select:none;pointer-events:auto}
+.text-editor .te-input{position:absolute;inset:0;width:100%;height:100%;resize:none;border:0;outline:0;background:transparent;padding:0;margin:0;line-height:1.25;overflow:hidden;cursor:text;white-space:pre-wrap;font-family:Inter,sans-serif;user-select:text}
+.text-editor .te-handle{position:absolute;right:-6px;bottom:-6px;width:13px;height:13px;border-radius:3px;background:var(--accent);border:2px solid var(--bg-root);cursor:nwse-resize;pointer-events:auto}
+.text-editor .te-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:5px 6px;background:var(--panel-2);border:1px solid var(--border-strong);border-radius:8px;box-shadow:var(--shadow);pointer-events:auto;max-width:min(90vw,360px)}
+.text-editor .te-toolbar select,.text-editor .te-toolbar input[type=number]{height:26px;padding:2px 5px;font-size:11px;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);border-radius:5px}
+.text-editor .te-family{max-width:110px}
+.text-editor .te-size{width:52px;text-align:center}
+.text-editor .te-align{max-width:78px}
+.text-editor .te-color{width:28px;height:26px;padding:0;border:1px solid var(--border);border-radius:5px;background:none;cursor:pointer}
+.text-editor .te-btn{height:26px;min-width:26px;padding:0 6px;border-radius:5px;border:1px solid var(--border);background:var(--panel-3);color:var(--text-secondary);font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+.text-editor .te-btn:hover{border-color:var(--border-strong);color:var(--text-primary)}
+.text-editor .te-btn.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.text-editor .te-apply{background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#04150f;border-color:transparent}
+.text-editor .te-cancel{color:var(--danger)}
+</style>
+</head>
+<body class="landing">
+
+<!-- ============ MENU BAR ============ -->
+<div id="menubar">
+  <div class="brand"><span class="dot"></span>OpenImageGen</div>
+
+  <div class="menu-item" data-menu>
+    <button type="button">File</button>
+    <div class="menu-dropdown">
+      <button type="button" id="mnSaveProject">Save project <span class="kbd">Ctrl+S</span></button>
+      <button type="button" id="mnOpenProject">Open project… <span class="kbd">Ctrl+O</span></button>
+      <button type="button" id="mnSaveAs">Save as new project…</button>
+      <div class="sep"></div>
+      <button type="button" id="mnNew">New canvas… <span class="kbd">Ctrl+N</span></button>
+      <button type="button" id="mnOpen">Import image…</button>
+      <div class="sep"></div>
+      <button type="button" id="mnExport">Export PNG <span class="kbd">Ctrl+Shift+S</span></button>
+      <div class="sep"></div>
+      <button type="button" id="mnHome">Open Graph workflow</button>
+      <button type="button" id="mnSettings">Settings &amp; models…</button>
+    </div>
+  </div>
+
+  <div class="menu-item" data-menu>
+    <button type="button">Edit</button>
+    <div class="menu-dropdown">
+      <button type="button" id="mnUndo">Undo <span class="kbd">Ctrl+Z</span></button>
+      <button type="button" id="mnRedo">Redo <span class="kbd">Ctrl+Shift+Z</span></button>
+      <div class="sep"></div>
+      <button type="button" id="mnCut">Cut <span class="kbd">Ctrl+X</span></button>
+      <button type="button" id="mnCopy">Copy <span class="kbd">Ctrl+C</span></button>
+      <button type="button" id="mnPaste">Paste <span class="kbd">Ctrl+V</span></button>
+    </div>
+  </div>
+
+  <div class="menu-item" data-menu>
+    <button type="button">Image</button>
+    <div class="menu-dropdown">
+      <button type="button" id="mnResize">Resize canvas…</button>
+      <button type="button" id="mnFlatten">Flatten image</button>
+    </div>
+  </div>
+
+  <div class="menu-item" data-menu>
+    <button type="button">Layer</button>
+    <div class="menu-dropdown">
+      <button type="button" id="mnAddLayer">New layer</button>
+      <button type="button" id="mnDupLayer">Duplicate layer</button>
+      <button type="button" id="mnMerge">Merge down</button>
+      <div class="sep"></div>
+      <button type="button" id="mnDelLayer">Delete layer</button>
+    </div>
+  </div>
+
+  <div class="menu-item" data-menu>
+    <button type="button">Select</button>
+    <div class="menu-dropdown">
+      <button type="button" id="mnSelAll">Select all <span class="kbd">Ctrl+A</span></button>
+      <button type="button" id="mnSelNone">Deselect <span class="kbd">Esc</span></button>
+    </div>
+  </div>
+
+  <div class="spacer"></div>
+  <input class="doc-title" id="projectName" value="Untitled" title="Project name" aria-label="Project name" style="background:var(--bg-input);border:1px solid var(--border);border-radius:6px;padding:5px 9px;font-size:12px;max-width:180px;color:var(--text-primary)">
+  <span class="doc-title" id="docTitle">1024 × 1024</span>
+  <span class="status-pill" id="statusPill" role="status" aria-live="polite">Ready</span>
+  <button class="iconbtn" id="btnUndo" title="Undo (Ctrl+Z)">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/></svg>
+  </button>
+  <button class="iconbtn" id="btnRedo" title="Redo (Ctrl+Shift+Z)">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 15-6.7L21 13"/></svg>
+  </button>
+  <button class="topbtn" id="btnSaveProject" title="Save project (Ctrl+S)">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+    Save
+  </button>
+  <a class="topbtn" id="btnSettings" href="/settings" title="Open settings (models, plugins, workflows)" style="text-decoration:none">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    Settings
+  </a>
+  <button class="topbtn" id="btnOpenProject" title="Open project (Ctrl+O)">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+    Projects
+  </button>
+  <button class="topbtn" id="btnWorkflow" title="Open the graph workflow editor">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M8.5 6h4.5a3 3 0 0 1 3 3"/><path d="M8.5 18h4.5a3 3 0 0 0 3-3"/></svg>
+    Graph
+  </button>
+  <button class="topbtn primary" id="btnExport" title="Export PNG (Ctrl+Shift+S)">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+    Export
+  </button>
+</div>
+
+<!-- ============ OPTIONS BAR ============ -->
+<div id="optionsbar">
+  <span class="opt-tool-name" id="optToolName">Brush</span>
+  <div class="opt-sep"></div>
+
+  <div class="opt-group">
+    <span class="opt-label">Size</span>
+    <input type="range" id="brushSize" min="1" max="400" value="24">
+    <span class="opt-val" id="brushSizeVal">24</span>
+  </div>
+  <div class="opt-group">
+    <span class="opt-label">Opacity</span>
+    <input type="range" id="brushOpacity" min="1" max="100" value="100">
+    <span class="opt-val" id="brushOpacityVal">100%</span>
+  </div>
+  <div class="opt-group">
+    <span class="opt-label">Hardness</span>
+    <input type="range" id="brushHardness" min="0" max="100" value="100">
+    <span class="opt-val" id="brushHardnessVal">100%</span>
+  </div>
+
+  <div class="opt-group" id="airbrushOpts" style="display:none">
+    <span class="opt-label">Flow</span>
+    <input type="range" id="brushFlow" min="1" max="100" value="18">
+    <span class="opt-val" id="brushFlowVal">18%</span>
+  </div>
+  <div class="opt-group" id="fillOpts" style="display:none">
+    <span class="opt-label">Tolerance</span>
+    <input type="range" id="fillTol" min="0" max="255" value="24">
+    <span class="opt-val" id="fillTolVal">24</span>
+  </div>
+  <div class="opt-group" id="shapeOpts" style="display:none">
+    <label class="oig-chk"><input type="checkbox" id="shapeFill"> Fill shape</label>
+  </div>
+  <div class="opt-group" id="gradientOpts" style="display:none">
+    <span class="opt-label">Type</span>
+    <select id="gradType"><option value="linear">Linear</option><option value="radial">Radial</option></select>
+  </div>
+  <div class="opt-group" id="textOpts" style="display:none">
+    <span class="opt-label">Text</span>
+    <input id="textValue" placeholder="Type and click canvas…" maxlength="120" style="width:170px">
+    <span class="opt-label">Size</span>
+    <input class="opt-num" id="textSize" type="number" value="32" min="8" max="256">
+  </div>
+  <div class="opt-group" id="cloneOpts" style="display:none">
+    <span class="hint" style="margin:0">Alt+click sets source · then drag to clone</span>
+  </div>
+
+  <div class="opt-sep"></div>
+  <div class="opt-group">
+    <span class="opt-label">Symmetry</span>
+    <select id="symmetrySelect">
+      <option value="off">Off</option>
+      <option value="vertical">Vertical</option>
+      <option value="horizontal">Horizontal</option>
+      <option value="quad">Quad</option>
+    </select>
+  </div>
+</div>
+
+<!-- ============ WORKSPACE ============ -->
+<div id="workspace">
+
+  <!-- Tool rail -->
+  <div id="toolrail">
+    <div class="tool-group-label">Paint</div>
+    <button class="tool active" data-tool="brush" title="Brush (B)">🖌<small>Brush</small></button>
+    <button class="tool" data-tool="eraser" title="Eraser (E)">🧽<small>Eraser</small></button>
+    <button class="tool" data-tool="airbrush" title="Airbrush (A)">💨<small>Airbrush</small></button>
+    <button class="tool" data-tool="fill" title="Fill bucket (F)">🪣<small>Fill</small></button>
+    <div class="tool-sep"></div>
+    <div class="tool-group-label">Shape</div>
+    <button class="tool" data-tool="line" title="Line (L)">╱<small>Line</small></button>
+    <button class="tool" data-tool="rect" title="Rectangle (R)">▭<small>Rect</small></button>
+    <button class="tool" data-tool="ellipse" title="Ellipse (O)">◯<small>Ellipse</small></button>
+    <button class="tool" data-tool="gradient" title="Gradient (G)">▤<small>Grad</small></button>
+    <div class="tool-sep"></div>
+    <div class="tool-group-label">Retouch</div>
+    <button class="tool" data-tool="picker" title="Eyedropper (I)">💉<small>Picker</small></button>
+    <button class="tool" data-tool="clone" title="Clone stamp (S)">⧉<small>Clone</small></button>
+    <button class="tool" data-tool="blur" title="Blur (U)">🌫<small>Blur</small></button>
+    <button class="tool" data-tool="smudge" title="Smudge (K)">👆<small>Smudge</small></button>
+    <button class="tool" data-tool="text" title="Text (T)">T<small>Text</small></button>
+    <div class="tool-sep"></div>
+    <div class="tool-group-label">Select</div>
+    <button class="tool" data-tool="select" title="Marquee (M)">⬚<small>Marquee</small></button>
+    <button class="tool" data-tool="lasso" title="Lasso (Q)">✎<small>Lasso</small></button>
+    <button class="tool" data-tool="move" title="Move (V)">✥<small>Move</small></button>
+    <button class="tool" data-tool="crop" title="Crop (C)">⌗<small>Crop</small></button>
+    <button class="tool" data-tool="hand" title="Pan (H)">✋<small>Pan</small></button>
+    <div class="tool-sep"></div>
+    <button class="tool" id="toolMask" title="AI inpaint mask">🎭<small>Mask</small></button>
+  </div>
+
+  <!-- Canvas -->
+  <div id="stage-wrap">
+    <!-- Contextual tool bar (floating) -->
+    <div id="contextbar" hidden>
+      <span id="cbToolName">Brush</span>
+      <div class="cb-sep"></div>
+      <input type="color" id="cbColor" value="#10b981" title="Color">
+      <div style="display:flex;align-items:center;gap:5px">Size<input class="num2" id="cbSize" type="number" min="1" max="400" value="24"></div>
+      <div class="cb-sep"></div>
+      <button class="mini" id="cbClearMask" hidden>Clear mask</button>
+      <button class="mini" id="cbInvertMask" hidden>Invert mask</button>
+      <button class="mini" id="cbShowMask" hidden>Hide mask</button>
+    </div>
+
+    <div id="stage"><div id="checker" aria-hidden="true"></div><canvas id="view"></canvas></div>
+
+    <!-- Empty state / create surface -->
+    <div id="empty-state">
+      <div class="empty-card">
+        <div class="empty-eyebrow">New document</div>
+        <h1>Create or open an image</h1>
+        <p>Start with a blank canvas, drop in an image to edit, or describe what you want and let a model generate it.</p>
+        <div class="create-grid">
+          <button class="create-card" id="startNew">
+            <span class="cc-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+            <span class="cc-title">New canvas</span>
+            <span class="cc-desc">Pick a size and background to paint on.</span>
+          </button>
+          <button class="create-card" id="startOpen">
+            <span class="cc-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></span>
+            <span class="cc-title">Open image</span>
+            <span class="cc-desc">Load a picture to retouch or extend.</span>
+          </button>
+          <button class="create-card" id="startGenerate">
+            <span class="cc-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/><path d="M5 3l.8 2.2L8 6l-2.2.8L5 9l-.8-2.2L2 6l2.2-.8z"/></svg></span>
+            <span class="cc-title">Generate</span>
+            <span class="cc-desc">Prompt a model and edit the result.</span>
+          </button>
+          <button class="create-card" id="startProjects">
+            <span class="cc-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 14l1.45-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.55 6a2 2 0 0 1-1.94 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.93a2 2 0 0 1 1.66.9l.82 1.2a2 2 0 0 0 1.66.9H18a2 2 0 0 1 2 2v2"/></svg></span>
+            <span class="cc-title">Projects</span>
+            <span class="cc-desc">Reopen a project saved in this browser.</span>
+          </button>
+          <a class="create-card" id="startSettings" href="/settings" style="text-decoration:none;color:inherit">
+            <span class="cc-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
+            <span class="cc-title">Settings</span>
+            <span class="cc-desc">Models, plugins, and saved sub-workflows.</span>
+          </a>
+          <a class="create-card" id="startWorkflow" href="/workflow" style="text-decoration:none;color:inherit">
+            <span class="cc-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><line x1="8.5" y1="6" x2="15.5" y2="6"/><line x1="7" y1="8.2" x2="10.8" y2="15.8"/><line x1="17" y1="8.2" x2="13.2" y2="15.8"/></svg></span>
+            <span class="cc-title">Graph workflow</span>
+            <span class="cc-desc">Build and run typed node graphs.</span>
+          </a>
+        </div>
+        <p class="empty-hint">Quick keys: <kbd>B</kbd> brush · <kbd>E</kbd> eraser · <kbd>G</kbd> gradient · <kbd>M</kbd> select · <kbd>Space</kbd> pan</p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:18px">
+          <a class="topbtn" href="/settings" style="text-decoration:none">⚙ Settings &amp; models</a>
+          <a class="topbtn" href="/workflow" style="text-decoration:none">◈ Graph workflow</a>
+        </div>
+      </div>
+    </div>
+
+    <!-- Zoom -->
+    <div id="zoombar">
+      <button id="zoomOut" title="Zoom out">−</button>
+      <span id="zoomlabel">100%</span>
+      <button id="zoomIn" title="Zoom in">+</button>
+      <button id="zoomFit" title="Fit">⤢</button>
+    </div>
+  </div>
+
+  <!-- Right inspector -->
+  <div id="inspector">
+    <div id="inspTabs">
+      <button class="insp-tab active" data-pane="create">Create</button>
+      <button class="insp-tab" data-pane="adjust">Adjust</button>
+      <button class="insp-tab" data-pane="layers">Layers</button>
+    </div>
+
+    <div id="inspBody">
+      <!-- CREATE pane -->
+      <div class="insp-pane active" data-pane="create">
+        <div class="panel-section">
+          <h3>AI Generate <span class="badge">helpers</span></h3>
+          <div id="genpanel">
+            <div class="field" id="genWorkflowField" style="margin-bottom:7px">
+              <label>Workflow plugin <span style="color:var(--text-tertiary);font-weight:400;font-size:10px">(optional)</span></label>
+              <select id="genWorkflow" title="Sub-workflow to run instead of raw model"><option value="">— None (use model) —</option></select>
+            </div>
+            <select id="genModel" title="Model"></select>
+            <textarea id="genPrompt" placeholder="Describe what to create or change…"></textarea>
+            <select id="genMode">
+              <option value="img2img">Edit current image (img2img)</option>
+              <option value="inpaint">Inpaint masked area</option>
+              <option value="new">Generate a new layer</option>
+            </select>
+            <details id="genAdvanced" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--bg-secondary)">
+              <summary style="cursor:pointer;font-size:11px;color:var(--text-secondary);font-weight:700;list-style:none">⚙ Advanced parameters</summary>
+              <div style="padding-top:8px">
+                <div class="field" id="genNegativeField" style="margin-bottom:8px">
+                  <label>Negative prompt</label>
+                  <textarea id="genNegative" placeholder="text, watermark, blurry, low quality, deformed" style="min-height:44px;font-size:12px"></textarea>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 8px">
+                  <div class="field" style="margin-bottom:8px;grid-column:1 / -1">
+                    <label>Seed <span style="color:var(--text-tertiary);font-weight:400;font-size:10px">(−1 = random)</span></label>
+                    <div class="row">
+                      <input id="genSeed" type="number" value="-1" step="1" style="flex:1;min-width:0">
+                      <button class="mini" id="genSeedRandom" type="button" title="Randomize seed">🎲</button>
+                    </div>
+                  </div>
+                  <div class="field" style="margin-bottom:8px" id="genStepsField">
+                    <label>Steps</label>
+                    <input id="genSteps" type="number" value="30" min="1" max="200" step="1">
+                  </div>
+                  <div class="field" style="margin-bottom:8px" id="genCfgField">
+                    <label>CFG / guidance</label>
+                    <input id="genCfg" type="number" value="7" min="0" max="50" step=".1">
+                  </div>
+                  <div class="field" style="margin-bottom:8px">
+                    <label>Width</label>
+                    <input id="genWidth" type="number" value="1024" min="64" max="2048" step="8">
+                  </div>
+                  <div class="field" style="margin-bottom:8px">
+                    <label>Height</label>
+                    <input id="genHeight" type="number" value="1024" min="64" max="2048" step="8">
+                  </div>
+                  <div class="field" style="margin-bottom:8px">
+                    <label>Batch</label>
+                    <input id="genBatch" type="number" value="1" min="1" max="8" step="1">
+                  </div>
+                </div>
+                <div class="field" style="margin-bottom:8px" id="genSamplerField">
+                  <label>Sampler</label>
+                  <select id="genSampler"></select>
+                </div>
+                <div class="field" style="margin-bottom:6px" id="genStrengthField">
+                  <label>Strength <span id="genStrengthVal" style="color:var(--text-tertiary);font-weight:400;margin-left:4px">0.65</span></label>
+                  <div class="row"><input type="range" id="genStrength" min="10" max="100" value="65"></div>
+                </div>
+                <p class="hint" id="genModelHint" style="margin-top:4px">Loading model info…</p>
+              </div>
+            </details>
+            <div class="progress-wrap" id="genProgress"><div class="progress-fill" id="genProgressFill"></div></div>
+            <button class="topbtn primary" id="genbtn" title="Run generation (uses the prompt above)">✨ Generate</button>
+            <p class="hint">Edit uses the flattened composite. Inpaint uses the 🎭 mask. New layer drops a fresh generation on top.</p>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <h3>Color</h3>
+          <div class="color-hero">
+            <div class="color-chip-wrap">
+              <input type="color" class="color-chip" id="colorFg" value="#10b981" title="Foreground color">
+              <input type="color" class="color-chip" id="colorBg" value="#ffffff" title="Background color">
+            </div>
+            <button class="mini" id="swapColors" title="Swap (X)">⇄ Swap</button>
+          </div>
+          <div id="palette"></div>
+          <div class="field" style="margin-top:10px;margin-bottom:6px">
+            <div class="row">
+              <input id="hexInput" placeholder="#10b981" style="flex:1;font-family:monospace" maxlength="7">
+              <button class="mini" id="hexApply" title="Apply hex">↵</button>
+            </div>
+          </div>
+          <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px">Recent</div>
+          <div id="recentColors" style="display:flex;gap:4px;flex-wrap:wrap"></div>
+        </div>
+
+        <div class="panel-section">
+          <h3>Selection</h3>
+          <div class="btn-grid four">
+            <button class="mini" id="selAll">All</button>
+            <button class="mini" id="selNone">None</button>
+            <button class="mini" id="selInvert">Invert</button>
+            <button class="mini accent" id="selApplyAI" title="Mask the selection and inpaint">AI →</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ADJUST pane (tool options + history) -->
+      <div class="insp-pane" data-pane="adjust">
+        <div class="panel-section">
+          <h3>Brush</h3>
+          <div class="field"><label>Size</label>
+            <div class="row"><input type="range" id="adjSize" min="1" max="400" value="24"><span class="val" id="adjSizeVal">24</span></div>
+          </div>
+          <div class="field"><label>Opacity</label>
+            <div class="row"><input type="range" id="adjOpacity" min="1" max="100" value="100"><span class="val" id="adjOpacityVal">100%</span></div>
+          </div>
+          <div class="field"><label>Hardness</label>
+            <div class="row"><input type="range" id="adjHardness" min="0" max="100" value="100"><span class="val" id="adjHardnessVal">100%</span></div>
+          </div>
+        </div>
+        <div class="panel-section">
+          <h3>History <span class="badge" id="historyBadge">—</span></h3>
+          <div id="historyList"></div>
+        </div>
+      </div>
+
+      <!-- LAYERS pane -->
+      <div class="insp-pane" data-pane="layers">
+        <div class="panel-section" style="padding-bottom:0">
+          <h3>Layers <span class="badge" id="layerCount">1</span></h3>
+        </div>
+        <div id="layersList"></div>
+        <div id="layerProps">
+          <div class="field" style="margin-bottom:9px"><label>Name</label><input id="layerName" placeholder="Layer name"></div>
+          <div class="field" style="margin-bottom:9px"><label>Opacity</label>
+            <div class="row"><input type="range" id="layerOpacity" min="0" max="100" value="100"><span class="val" id="layerOpacityVal">100%</span></div>
+          </div>
+          <div class="field" style="margin-bottom:9px"><label>Blend</label><select id="layerBlend"></select></div>
+          <div class="btn-grid">
+            <button class="mini" id="layerLock">🔒 Lock</button>
+            <button class="mini" id="layerMaskToggle">🎭 Mask</button>
+          </div>
+        </div>
+        <div id="layerBar">
+          <button id="layerAdd" title="New layer">＋</button>
+          <button id="layerDup" title="Duplicate">⧉</button>
+          <button id="layerMerge" title="Merge down">⇩</button>
+          <button id="layerFlatten" title="Flatten all">▤</button>
+          <button id="layerClear" title="Clear">⌫</button>
+          <button id="layerDel" title="Delete">🗑</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<!-- New canvas modal -->
+<div class="modal-overlay" id="newModal" hidden>
+  <div class="modal">
+    <header><h2>New canvas</h2><button class="modal-close" data-close>×</button></header>
+    <div class="mbody">
+      <div class="field"><label>Width</label><input id="newW" type="number" value="1024" min="16" max="4096"></div>
+      <div class="field"><label>Height</label><input id="newH" type="number" value="1024" min="16" max="4096"></div>
+      <div class="field"><label>Background</label>
+        <select id="newBg"><option value="transparent">Transparent</option><option value="white">White</option><option value="black">Black</option></select>
+      </div>
+      <button class="topbtn primary" id="newCreate" style="width:100%;justify-content:center;margin-top:10px">Create canvas</button>
+    </div>
+  </div>
+</div>
+
+<!-- Resize modal -->
+<div class="modal-overlay" id="resizeModal" hidden>
+  <div class="modal">
+    <header><h2>Resize canvas</h2><button class="modal-close" data-close>×</button></header>
+    <div class="mbody">
+      <div class="field"><label>Width</label><input id="rsW" type="number" min="16" max="4096"></div>
+      <div class="field"><label>Height</label><input id="rsH" type="number" min="16" max="4096"></div>
+      <label class="oig-chk" style="margin-top:4px"><input type="checkbox" id="rsScale"> Scale layers proportionally</label>
+      <button class="topbtn primary" id="rsApply" style="width:100%;justify-content:center;margin-top:12px">Apply</button>
+    </div>
+  </div>
+</div>
+
+<!-- Projects browser modal -->
+<div class="modal-overlay" id="projectsModal" hidden>
+  <div class="modal" style="width:min(640px,100%)">
+    <header><h2>Projects</h2><button class="modal-close" data-close>×</button></header>
+    <div class="mbody">
+      <div id="projectsList" style="display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow:auto"></div>
+      <button class="topbtn primary" id="projectsNew" style="width:100%;justify-content:center;margin-top:14px">＋ New project</button>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="fileInput" accept="image/*" hidden>
+<script src="/static/editor_core.js?v=2"></script>
+<script src="/static/editor_tools.js?v=2"></script>
+<script src="/static/editor_project.js?v=2"></script>
+<script src="/static/editor_ai.js?v=2"></script>
+<script src="/static/editor_app.js?v=2"></script>
+</body>
+</html>

@@ -15,7 +15,10 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("OpenImageGen.assets")
 
-ALLOWED_EXTENSIONS = {".safetensors", ".gguf", ".ckpt", ".pt", ".bin"}
+# Restrict uploads to memory-mapped, non-executable formats. Pickle-based
+# formats (``.ckpt``/``.pt``/``.bin``) can execute arbitrary code on load, so
+# they are intentionally rejected here.
+ALLOWED_EXTENSIONS = {".safetensors", ".gguf"}
 
 class AssetManager:
     """Stores user-supplied model files without exposing arbitrary host paths."""

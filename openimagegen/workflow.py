@@ -237,6 +237,88 @@ def execute_workflow(
 def compile_workflow(workflow: WorkflowDefinition) -> Tuple[str, Dict[str, Any]]:
     return execute_workflow(workflow)
 
+
+def execute_subworkflow_graph(
+    workflow: WorkflowDefinition,
+    input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    report: Optional[Callable[[int, str], None]] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Execute every node in a graph (no terminal requirement) and return outputs.
+
+    Unlike :func:`execute_workflow`, this helper:
+
+    * does **not** require the graph to end in an Output/Preview terminal, so
+      prompt-building sub-workflows that only produce text are supported;
+    * applies ``input_overrides`` (``{node_id: {field_key: value}}``) to node
+      params *before* validation, so sub-workflow inputs may satisfy required
+      fields without editing the saved definition.
+
+    Returns a mapping ``{node_id: {output_slot: value}}`` containing the output
+    dictionary of every executed node.
+    """
+    if input_overrides:
+        for node in workflow.nodes:
+            overrides = input_overrides.get(node.id) or {}
+            for key, value in overrides.items():
+                node.params[key] = value
+
+    index, specs, references = _index_and_validate(workflow)
+    _detect_cycles(index)
+    registry = get_node_registry()
+
+    ordered: List[str] = []
+    visited: Set[str] = set()
+
+    def visit(node_id: str) -> None:
+        if node_id in visited:
+            return
+        visited.add(node_id)
+        for reference in index[node_id].inputs.values():
+            visit(reference.split(".", 1)[0])
+        ordered.append(node_id)
+
+    for node_id in index:
+        visit(node_id)
+
+    values: Dict[str, Dict[str, Any]] = {}
+    context = NodeExecutionContext(
+        report=report or (lambda progress, message: None),
+        is_cancelled=is_cancelled or (lambda: False),
+    )
+    for position, node_id in enumerate(ordered):
+        context.checkpoint()
+        node = index[node_id]
+        spec = specs[node_id]
+        inputs = {
+            slot: values[reference.split(".", 1)[0]][references[f"{node_id}.{slot}"]]
+            for slot, reference in node.inputs.items()
+        }
+        context.report(
+            int(position / max(1, len(ordered)) * 100),
+            f"Executing {spec.title} ({node_id})…",
+        )
+        try:
+            output = registry.get(node.type).execute(dict(node.params), inputs, context)
+        except Exception as error:
+            raise WorkflowValidationError(
+                f"Node '{node_id}' ({spec.title}) failed: {error}"
+            ) from error
+        if not isinstance(output, dict):
+            raise WorkflowValidationError(
+                f"Node '{node_id}' did not return an output dictionary."
+            )
+        for port in spec.outputs:
+            if port.slot not in output:
+                raise WorkflowValidationError(
+                    f"Node '{node_id}' omitted output '{port.slot}'."
+                )
+        values[node_id] = output
+        for field in spec.fields:
+            if field.secret:
+                node.params.pop(field.key, None)
+    return values
+
 def redact_workflow(workflow: WorkflowDefinition) -> Dict[str, Any]:
     registry = get_node_registry()
     result = workflow.model_dump()

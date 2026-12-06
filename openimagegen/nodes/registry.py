@@ -40,6 +40,40 @@ class NodeRegistry:
             logger.info(f"Registered {handler.spec.origin} workflow node '{node_type}'.")
         return handler_class
 
+    def register_instance(self, handler: BaseWorkflowNode, origin: str = "community") -> None:
+        """Register an already-constructed node instance.
+
+        Used for dynamically generated nodes (for example a composite
+        sub-workflow node) whose ``spec`` is derived from runtime data rather
+        than being hard-coded in a subclass. Unlike :meth:`register`, the same
+        ``type`` may be replaced when its ``origin`` matches.
+        """
+        if not isinstance(getattr(handler, "spec", None), NodeSpec):
+            raise TypeError(f"{handler.__class__.__name__} must define a NodeSpec.")
+        with self._lock:
+            handler.spec.origin = origin
+            existing = self._handlers.get(handler.spec.type)
+            if existing is not None and existing.spec.origin != origin:
+                raise ValueError(
+                    f"Workflow node type '{handler.spec.type}' is already registered "
+                    f"by origin '{existing.spec.origin}'."
+                )
+            self._handlers[handler.spec.type] = handler
+            logger.info(
+                f"Registered {origin} workflow node '{handler.spec.type}'."
+            )
+
+    def unregister_by_origin(self, origin: str) -> int:
+        """Remove every handler whose ``spec.origin`` equals ``origin``."""
+        with self._lock:
+            to_remove = [
+                key for key, handler in self._handlers.items()
+                if handler.spec.origin == origin
+            ]
+            for key in to_remove:
+                del self._handlers[key]
+            return len(to_remove)
+
     def get(self, node_type: str) -> BaseWorkflowNode:
         with self._lock:
             handler = self._handlers.get(node_type)

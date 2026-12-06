@@ -35,9 +35,31 @@
     let latestJobs = [];
     let requestInFlight = false;
     let watchUntil = 0;
+    let isAdmin = null; // unknown until the health probe resolves
 
     function headers() {
         return typeof authHeaders === 'function' ? authHeaders() : {};
+    }
+
+    // ``/v1/downloads`` is admin-only; probe once so non-admins never poll it.
+    async function resolveAdmin() {
+        if (isAdmin !== null) return isAdmin;
+        try {
+            const response = await fetch('/health', { headers: headers() });
+            if (response.ok) {
+                const data = await response.json();
+                isAdmin = Boolean(data.is_admin);
+            } else {
+                isAdmin = false;
+            }
+        } catch {
+            isAdmin = false;
+        }
+        if (!isAdmin) {
+            panel.hidden = true;
+            toggle.hidden = true;
+        }
+        return isAdmin;
     }
 
     function createJobElement(job) {
@@ -87,6 +109,7 @@
     }
 
     async function refresh() {
+        if (!(await resolveAdmin())) return;
         if (requestInFlight) return;
         requestInFlight = true;
         try {
@@ -107,6 +130,7 @@
     }
 
     function schedulePoll() {
+        if (isAdmin === false) return;
         if (timer) clearTimeout(timer);
         let delay = 0;
         if (hasActiveJobs()) delay = 1000;
@@ -135,6 +159,7 @@
     }
 
     async function open() {
+        if (!(await resolveAdmin())) return;
         panel.hidden = false;
         await refresh();
         schedulePoll();

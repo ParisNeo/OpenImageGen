@@ -10,8 +10,9 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from PIL import Image
 
@@ -19,6 +20,39 @@ from .base import BaseModelAdapter
 from .registry import get_registry
 
 logger = logging.getLogger("OpenImageGen.models.flux")
+
+
+def _invoke_pipeline(
+    pipeline: Any,
+    kwargs: Dict[str, Any],
+    callback: Optional[Any],
+) -> List[Image.Image]:
+    """Call ``pipeline`` while tolerating diffusers API drift.
+
+    Recent ``FluxPipeline``/``FluxImg2ImgPipeline`` builds removed the legacy
+    ``callback``/``callback_steps`` arguments in favour of
+    ``callback_on_step_end(pipe, step, timestep, callback_kwargs)``. The service
+    layer still supplies the legacy three-arg callback, so we introspect the
+    pipeline signature, translate the callback when the modern hook exists, and
+    drop any keyword the pipeline does not accept. Without this, a stale
+    ``callback`` kwarg aborts generation with ``unexpected keyword argument``.
+    """
+    accepted = set(inspect.signature(pipeline.__call__).parameters)
+    call_kwargs = dict(kwargs)
+
+    if callback is not None and "callback_on_step_end" in accepted:
+        def _on_step_end(pipe: Any, step: int, timestep: int, cb_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+            callback(step, timestep, cb_kwargs.get("latents"))
+            return cb_kwargs
+
+        call_kwargs["callback_on_step_end"] = _on_step_end
+
+    call_kwargs = {
+        key: value
+        for key, value in call_kwargs.items()
+        if key in accepted and value is not None
+    }
+    return pipeline(**call_kwargs).images
 
 
 @get_registry().register
@@ -96,8 +130,7 @@ class FluxAdapter(BaseModelAdapter):
             "callback": callback,
             "callback_steps": callback_steps,
         }
-        kwargs = {k: v for k, v in kwargs.items() if v is not None}
-        return pipeline(**kwargs).images
+        return _invoke_pipeline(pipeline, kwargs, callback)
 
     def supports_img2img(self) -> bool:
         return True
@@ -132,8 +165,7 @@ class FluxAdapter(BaseModelAdapter):
             "callback": callback,
             "callback_steps": callback_steps,
         }
-        kwargs = {k: v for k, v in kwargs.items() if v is not None}
-        return img2img_pipe(**kwargs).images
+        return _invoke_pipeline(img2img_pipe, kwargs, callback)
 
     def get_default_params(self) -> dict:
         return {"guidance_scale": 0.0, "num_inference_steps": 4, "num_images_per_prompt": 1}

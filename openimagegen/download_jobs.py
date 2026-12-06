@@ -21,6 +21,7 @@ class DownloadJobManager:
 
     def __init__(self) -> None:
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._events: Dict[str, threading.Event] = {}
         self._lock = threading.RLock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oig-download")
 
@@ -51,11 +52,21 @@ class DownloadJobManager:
                 "error": None,
             }
             self._jobs[job_id] = job
+            self._events[job_id] = threading.Event()
 
         self._executor.submit(self._run, job_id, worker)
         return self.get(job_id) or {}
 
     def _run(self, job_id: str, worker: DownloadWorker) -> None:
+        try:
+            self._execute(job_id, worker)
+        finally:
+            with self._lock:
+                event = self._events.pop(job_id, None)
+                if event is not None:
+                    event.set()
+
+    def _execute(self, job_id: str, worker: DownloadWorker) -> None:
         self._update(
             job_id,
             status="running",
@@ -70,17 +81,25 @@ class DownloadJobManager:
 
         try:
             results = worker(report)
+            # A worker may include an ``__message__`` control key to surface a
+            # human-readable outcome (e.g. "Moved 128 files to D:\models.").
+            # Pop it so stored results only contain real per-key data, and use
+            # it to override the default succeeded/failed wording.
+            custom_message = None
+            if isinstance(results, dict):
+                custom_message = results.pop("__message__", None)
             succeeded = bool(results) and all(results.values())
             failed_models = [key for key, success in results.items() if not success]
+            default_message = (
+                "All model files are ready."
+                if succeeded
+                else f"Download failed for: {', '.join(failed_models) or 'unknown model'}"
+            )
             self._update(
                 job_id,
                 status="completed" if succeeded else "failed",
                 progress=100 if succeeded else None,
-                message=(
-                    "All model files are ready."
-                    if succeeded
-                    else f"Download failed for: {', '.join(failed_models) or 'unknown model'}"
-                ),
+                message=custom_message or default_message,
                 results=results,
                 finished_at=time.time(),
             )
@@ -103,6 +122,21 @@ class DownloadJobManager:
         with self._lock:
             job = self._jobs.get(job_id)
             return dict(job) if job else None
+
+    def wait(self, job_id: str, timeout: Optional[float] = None) -> bool:
+        """Block until the download job reaches a terminal state.
+
+        Returns ``True`` once the job is no longer pending/running (or is
+        unknown), and ``False`` only if ``timeout`` elapses first. Waiting is
+        event-based, so it parks the caller's thread without busy-polling.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            already_done = job is None or job["status"] not in {"pending", "running"}
+            event = self._events.get(job_id)
+        if already_done or event is None:
+            return True
+        return event.wait(timeout)
 
     def list(self) -> List[Dict[str, Any]]:
         with self._lock:

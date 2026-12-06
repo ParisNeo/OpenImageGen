@@ -59,6 +59,20 @@ def test_model_cards_drive_specialized_presets():
     assert turbo["guidance_scale"] == 1.0
 
 
+def test_sana_honors_native_resolution_for_small_variant():
+    profiles = generation_profiles("sana_600m_512", {
+        "name": "Efficient-Large-Model/Sana_600M_512px_diffusers", "type": "sana",
+    })
+    assert profiles["recommended"]["width"] == 512
+    assert profiles["recommended"]["height"] == 512
+    assert profiles["quality"]["width"] == 512
+
+    big = generation_profiles("sana_1_6b_1024", {
+        "name": "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers", "type": "sana",
+    })
+    assert big["recommended"]["width"] == 1024
+
+
 def test_templates_are_complete_and_have_declared_model_families():
     templates = generation_templates()
     assert len(templates) >= 8

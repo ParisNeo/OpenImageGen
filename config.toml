@@ -1,12 +1,15 @@
+default_model = "stable_diffusion_1_5"
+file_retention_time = 3600
+cleanup_interval_seconds = 900
+
 [settings]
 default_model = "stable_diffusion_1_5"
-# Fail at startup rather than silently running GPU requests on CPU.
 force_gpu = true
 use_gpu = true
 dtype = "float16"
 auto_download_models = true
-output_folder = "./outputs"
-model_cache_dir = "./models"
+output_folder = "C:\\Users\\aloui\\Documents\\ai\\OpenImageGen\\outputs"
+model_cache_dir = "E:\\models"
 asset_dir = "./model_assets"
 max_asset_upload_gb = 32
 port = 8089
@@ -22,15 +25,32 @@ num_images_per_prompt = 1
 [auth]
 enabled = false
 allow_anonymous = true
+anonymous_is_admin = true
 
 [execution]
 max_workers = 2
 max_concurrent_jobs_per_user = 1
 
-# Trusted server-side workflow plugins. Only enable for code you have reviewed.
 [plugins]
 enabled = false
-paths = ["./nodes"]
+paths = [ "./nodes",]
+install_dir = "./nodes/installed"
+
+[llm]
+enabled = true
+base_url = "http://127.0.0.1:9642/v1"
+model = ""
+api_key_env = "OPENAI_API_KEY"
+system_prompt = ""
+timeout_seconds = 60
+verify_ssl = true
+temperature = 0.7
+max_tokens = 512
+
+[security]
+artifact_secret = "_r4XVJmanrTijM7085UkaXeJ6w9HWrHgasDshK-wdoYIGVVUDA0ZdTGHjHfzzlA3"
+
+[server]
 
 [models.stable_diffusion_1_5]
 name = "runwayml/stable-diffusion-v1-5"
@@ -39,6 +59,14 @@ type = "stable_diffusion"
 [models.stable_diffusion_xl]
 name = "stabilityai/stable-diffusion-xl-base-1.0"
 type = "stable_diffusion_xl"
+
+[models.flux_schnell]
+name = "black-forest-labs/FLUX.1-schnell"
+type = "flux"
+
+[models.shuttle_3_diffusion]
+name = "shuttleai/shuttle-3-diffusion"
+type = "flux"
 
 [models.dreamshaper_8]
 name = "Lykon/dreamshaper-8"
@@ -55,6 +83,18 @@ type = "stable_diffusion"
 [models.sdxl_turbo]
 name = "stabilityai/sdxl-turbo"
 type = "stable_diffusion_xl"
+
+[models.tiny_sd]
+name = "segmind/tiny-sd"
+type = "stable_diffusion"
+
+[models.ssd_1b]
+name = "segmind/SSD-1B"
+type = "stable_diffusion_xl"
+
+[models.sana_600m_512]
+name = "Efficient-Large-Model/Sana_600M_512px_diffusers"
+type = "sana"
 
 [models.stable_diffusion_3_5_medium]
 name = "stabilityai/stable-diffusion-3.5-medium"
@@ -101,14 +141,10 @@ quality = "hd"
 name = "Qwen/Qwen-Image"
 type = "qwen_image"
 
-[models.flux_schnell]
-name = "black-forest-labs/FLUX.1-schnell"
-type = "flux"
-
 [models.flux_schnell_gguf_q2_k]
 name = "Comfy-Org/FLUX.1-schnell"
 type = "flux_gguf"
-base_repositories = ["black-forest-labs/FLUX.1-schnell"]
+base_repositories = [ "black-forest-labs/FLUX.1-schnell",]
 gguf_source = "city96/FLUX.1-schnell-gguf"
 gguf_filename = "flux1-schnell-Q2_K.gguf"
 label = "FLUX.1-schnell · Q2_K"
@@ -118,11 +154,20 @@ catalog_preset = "flux-schnell-q2-k"
 [models.flux_schnell_gguf_q4_k_s]
 name = "black-forest-labs/FLUX.1-schnell"
 type = "flux_gguf"
-base_repositories = ["Comfy-Org/FLUX.1-schnell"]
+base_repositories = [ "Comfy-Org/FLUX.1-schnell",]
 gguf_source = "city96/FLUX.1-schnell-gguf"
 gguf_filename = "flux1-schnell-Q4_K_S.gguf"
 label = "FLUX.1-schnell · Q4_K_S"
 quantization = "Q4_K_S"
 catalog_preset = "flux-schnell-q4-k-s"
+
+[auth.sso]
+enabled = false
+provider = ""
+issuer = ""
+client_id = ""
+client_secret_env = ""
+scopes = [ "openid", "email", "profile",]
+admin_group = ""
 
 [auth.users]

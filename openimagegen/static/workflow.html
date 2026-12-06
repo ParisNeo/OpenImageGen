@@ -99,6 +99,28 @@ button { color: inherit; }
     cursor: grab;
 }
 .ws-canvas.panning { cursor: grabbing; }
+.ws-canvas.space-pan { cursor: grab; }
+.ws-canvas.space-pan.panning { cursor: grabbing; }
+.ws-canvas-empty {
+    position: absolute; inset: 0; z-index: 8;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+    padding: 32px; text-align: center; pointer-events: none;
+}
+.ws-canvas-empty[hidden] { display: none !important; }
+.ws-canvas-empty > * { pointer-events: auto; }
+.ws-empty-icon {
+    width: 60px; height: 60px; border-radius: 50%; display: grid; place-items: center;
+    font-size: 30px; font-weight: 300; color: var(--accent);
+    background: var(--panel); border: 1px dashed var(--border-strong);
+}
+.ws-empty-title { font-size: 15px; font-weight: 700; }
+.ws-empty-desc { color: var(--muted); font-size: 12px; max-width: 340px; line-height: 1.5; }
+.ws-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.ws-save-status {
+    font-size: 10px; font-weight: 650; letter-spacing: .04em; color: var(--accent);
+    opacity: 0; transition: opacity .2s; min-width: 44px;
+}
+.ws-save-status.visible { opacity: 1; }
 .ws-world { position: absolute; left: 0; top: 0; width: 5000px; height: 3500px; transform-origin: 0 0; }
 .ws-edges { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; z-index: 1; }
 .ws-edge { fill: none; stroke-width: 2.2; stroke-linecap: round; opacity: .85; }
@@ -232,6 +254,19 @@ textarea.inspector-input { min-height: 80px; resize: vertical; }
 .ws-result-image { display: block; max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; background: #000; }
 .ws-result-error { max-width: 520px; color: #fca5a5; text-align: center; white-space: pre-wrap; }
 .ws-result-actions { justify-content: center; flex-wrap: wrap; }
+.ws-modal-overlay { position: fixed; inset: 0; z-index: 350; display: flex; align-items: center; justify-content: center; padding: 24px; background: #000c; backdrop-filter: blur(6px); }
+.ws-modal-overlay[hidden] { display: none !important; }
+.ws-modal { width: min(720px, 100%); max-height: 92vh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: 0 24px 80px #000c; overflow: hidden; }
+.ws-modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid var(--border); }
+.ws-modal-header h2 { font-size: 15px; margin: 0; }
+.ws-modal-body { padding: 16px 20px; overflow: auto; }
+.ws-modal-footer { display: flex; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--border); }
+.ws-check-row { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 4px; font-size: 11.5px; color: var(--muted); }
+.ws-check-row:hover { background: var(--panel-2); }
+.ws-check-row input[type=checkbox] { accent-color: var(--accent); }
+.ws-check-row code { color: var(--accent-2); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.ws-check-row .ws-slot-input { width: 110px; background: var(--input); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; color: var(--text); font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.ws-check-row .ws-kind-badge { font-size: 9.5px; padding: 1px 6px; border-radius: 3px; background: var(--panel-2); color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .ws-toasts { position: fixed; right: 18px; bottom: 72px; z-index: 400; display: grid; gap: 7px; max-width: min(380px, calc(100vw - 36px)); }
 .ws-toast { padding: 10px 13px; border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); border-radius: 7px; background: #1b232deF; box-shadow: var(--shadow); font-size: 12px; }
 .ws-toast.error { border-left-color: var(--danger); }
@@ -356,6 +391,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
             <span class="ws-brand-text"><h1>OpenImageGen</h1><small>Workflow editor</small></span>
         </a>
         <input class="ws-name" id="workflowName" value="untitled_workflow" aria-label="Workflow name">
+        <span class="ws-save-status" id="saveStatus" aria-live="polite"></span>
         <div class="ws-toolbar">
             <span style="display:flex;gap:4px;align-items:center;">
                 <input class="ws-api-key" id="apiKeyInput" type="password" placeholder="API key (optional)" autocomplete="off" aria-label="API key">
@@ -371,7 +407,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
             <button class="btn" id="saveBtn">Save</button>
             <button class="btn" id="arrangeBtn">Arrange</button>
             <button class="btn" id="clearBtn">Clear</button>
+            <button class="btn" id="saveSubWfBtn" title="Save this workflow as a reusable node">+ Sub-workflow</button>
             <button class="btn" id="reloadNodesBtn" title="Discover or reload community nodes">Nodes</button>
+            <a class="btn" id="settingsBtn" href="/settings" title="Open settings" style="text-decoration:none">⚙ Settings</a>
             <button class="btn" id="downloadsBtn">Downloads</button>
             <button class="btn btn-danger" id="cancelBtn" hidden>Cancel</button>
             <button class="btn btn-primary" id="runBtn">Run workflow</button>
@@ -385,7 +423,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
             <div id="nodePalette"></div>
             <div class="ws-help">
                 <strong>Connect:</strong> drag from a right output port to a left input port, or click each port in sequence.<br><br>
-                <strong>Navigate:</strong> drag empty space to pan, scroll to zoom, and drag headers to move nodes.<br><br>
+                <strong>Navigate:</strong> drag empty space to pan, hold <em>Space</em> to pan anywhere, scroll to zoom, drag headers to move nodes. <kbd>Ctrl</kbd>+<kbd>F</kbd> focuses search.<br><br>
                 <strong>Disconnect:</strong> click a connected input port. Press Delete to remove the selected node.<br><br>
                 <strong>Generate:</strong> connect Sampler/Img2Img <em>generated image</em> directly to Preview Image, then run. Use <em>generation params</em> only for Output. Load Image → Preview Image displays an input immediately.
             </div>
@@ -394,6 +432,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
         <section class="ws-canvas" id="canvas" aria-label="Workflow canvas">
             <div class="ws-world" id="world">
                 <svg class="ws-edges" id="edges" aria-hidden="true"><g id="edgeGroup"></g></svg>
+            </div>
+            <div class="ws-canvas-empty" id="canvasEmpty" hidden>
+                <div class="ws-empty-icon">＋</div>
+                <div class="ws-empty-title">Start building</div>
+                <div class="ws-empty-desc">Add nodes from the palette on the left, or drop in a starter graph to get going.</div>
+                <div class="ws-empty-actions">
+                    <button class="btn btn-primary" id="emptyAddPrompt" type="button">＋ Prompt node</button>
+                    <button class="btn" id="emptySeed" type="button">Seed starter graph</button>
+                </div>
             </div>
             <div class="ws-canvas-tools">
                 <button class="btn" id="zoomOut" title="Zoom out">−</button>
@@ -425,6 +472,60 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     <div class="ws-result-actions" id="resultActions"></div>
 </div>
 <div class="ws-toasts" id="toasts" aria-live="polite"></div>
+
+<!-- Sub-workflow save modal -->
+<div class="ws-modal-overlay" id="subWfModal" hidden role="dialog" aria-modal="true" aria-labelledby="subWfTitle">
+  <div class="ws-modal">
+    <header class="ws-modal-header">
+      <h2 id="subWfTitle">Save as sub-workflow</h2>
+      <button class="btn" type="button" id="subWfClose">✕</button>
+    </header>
+    <div class="ws-modal-body">
+      <p style="color:var(--muted);font-size:12px;margin-bottom:12px">
+        Package the current workflow as a single reusable node. Pick which node
+        outputs become the new node's outputs and which node fields become its inputs.
+      </p>
+      <div class="grid three" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px">
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Name
+          <input id="subWfName" type="text" placeholder="My prompt builder" style="background:var(--input);border:1px solid var(--border);border-radius:6px;padding:7px 8px;color:var(--text)">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Id (slug)
+          <input id="subWfId" type="text" placeholder="my_prompt_builder" style="background:var(--input);border:1px solid var(--border);border-radius:6px;padding:7px 8px;color:var(--text)">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
+          Category
+          <input id="subWfDesc" type="text" placeholder="Description (optional)" style="background:var(--input);border:1px solid var(--border);border-radius:6px;padding:7px 8px;color:var(--text)">
+        </label>
+      </div>
+
+      <h3 class="ws-section-title" style="margin-top:6px">Outputs</h3>
+      <div id="subWfOutputs" style="max-height:180px;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:6px;margin-bottom:14px"></div>
+
+      <h3 class="ws-section-title">Inputs</h3>
+      <div id="subWfInputs" style="max-height:180px;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:6px;margin-bottom:14px"></div>
+
+      <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px">
+        <label style="display:flex;align-items:center;gap:8px;color:var(--text);font-size:12px">
+          <input type="checkbox" id="subWfEditor">
+          Publish to Studio editor (callable from the generation panel)
+        </label>
+        <p style="color:var(--dim);font-size:11px;margin:0">
+          When <strong>Publish to Studio editor</strong> is on, the workflow must include an Output node.
+          Editor inputs (<code>prompt</code>, <code>init_image_id</code>, <code>mask_image_id</code>, <code>seed</code>,
+          <code>width</code>, <code>height</code>, <code>num_inference_steps</code>, <code>guidance_scale</code>,
+          <code>strength</code>) map automatically by slot name, or explicitly via the mapping's editor alias.
+        </p>
+      </div>
+    </div>
+    <footer class="ws-modal-footer">
+      <span id="subWfError" style="color:var(--danger);font-size:12px;flex:1"></span>
+      <button class="btn" type="button" id="subWfCancel">Cancel</button>
+      <button class="btn btn-primary" type="button" id="subWfSave">Save sub-workflow</button>
+    </footer>
+  </div>
+</div>
 
 <script>
 'use strict';
@@ -530,12 +631,15 @@ const state = {
 const els = {};
 let saveTimer = null;
 let edgeFrame = null;
+let spaceHeld = false;
+let lastSavedFlash = 0;
 
 function cacheDom() {
     ['workflowName', 'apiKeyInput', 'loadBtn', 'saveBtn', 'arrangeBtn', 'clearBtn', 'runBtn', 'cancelBtn',
      'canvas', 'world', 'edges', 'edgeGroup', 'inspector', 'zoomLabel', 'zoomOut', 'zoomIn', 'fitBtn',
      'reloadNodesBtn', 'resetViewBtn', 'statusDot', 'statusText', 'progressFill', 'results', 'toasts',
-     'resultOverlay', 'resultClose', 'resultStage', 'resultActions', 'resultTitle', 'nodePalette', 'nodeSearch', 'themeSelect'].forEach(id => {
+     'resultOverlay', 'resultClose', 'resultStage', 'resultActions', 'resultTitle', 'nodePalette', 'nodeSearch', 'themeSelect',
+     'canvasEmpty', 'saveStatus', 'emptyAddPrompt', 'emptySeed'].forEach(id => {
         els[id] = document.getElementById(id);
     });
 }
@@ -619,7 +723,19 @@ function saveLocal() {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(serializeWorkflow(true, false)));
         if (els.apiKeyInput.value.trim()) localStorage.setItem(API_KEY_STORAGE, els.apiKeyInput.value.trim());
         else localStorage.removeItem(API_KEY_STORAGE);
+        flashSaved();
     } catch (error) { console.warn('Could not save workflow:', error); }
+}
+
+function flashSaved() {
+    if (!els.saveStatus) return;
+    const now = Date.now();
+    if (now - lastSavedFlash < 800) return;
+    lastSavedFlash = now;
+    els.saveStatus.textContent = 'Saved';
+    els.saveStatus.classList.add('visible');
+    clearTimeout(flashSaved._timer);
+    flashSaved._timer = setTimeout(() => els.saveStatus.classList.remove('visible'), 1200);
 }
 
 function serializeWorkflow(includeViewport = false, includeSecrets = false) {
@@ -1038,6 +1154,7 @@ function renderNodes() {
         element.addEventListener('pointerdown', () => selectNode(node.id));
         els.world.appendChild(element);
     });
+    if (els.canvasEmpty) els.canvasEmpty.toggleAttribute('hidden', state.nodes.length > 0);
     updateNodeProgressBars();
 }
 
@@ -1371,7 +1488,7 @@ function cancelConnection(redraw = true) {
 }
 
 function startNodeDrag(event, id) {
-    if (event.button !== 0 || event.target.closest('button')) return;
+    if (spaceHeld || event.button !== 0 || event.target.closest('button')) return;
     event.preventDefault();
     event.stopPropagation();
     selectNode(id);
@@ -1478,13 +1595,232 @@ function arrangeNodes() {
     scheduleSave();
 }
 
+// ---------------------------------------------------------------------------
+// Save this workflow as a reusable sub-workflow node
+// ---------------------------------------------------------------------------
+function slugify(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48);
+}
+
+function openSubWfModal() {
+  const modal = document.getElementById('subWfModal');
+  if (!modal) return;
+  document.getElementById('subWfError').textContent = '';
+  const nameInput = document.getElementById('subWfName');
+  const idInput = document.getElementById('subWfId');
+  const descInput = document.getElementById('subWfDesc');
+  const wfName = els.workflowName.value.trim() || 'My workflow';
+  nameInput.value = wfName;
+  idInput.value = slugify(wfName);
+  descInput.value = '';
+
+  renderSubWfOutputs();
+  renderSubWfInputs();
+  document.getElementById('subWfEditor').checked = false;
+  modal.hidden = false;
+}
+
+function renderSubWfOutputs() {
+  const host = document.getElementById('subWfOutputs');
+  if (!host) return;
+  host.replaceChildren();
+  const candidates = [];
+  state.nodes.forEach(node => {
+    const spec = NODE_SPECS[node.type];
+    const outs = spec.outputs || [spec.output].filter(Boolean);
+    outs.forEach(out => candidates.push({ node, out }));
+  });
+  if (!candidates.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No output ports to expose yet — add some nodes first.';
+    host.appendChild(empty);
+    return;
+  }
+  candidates.forEach(({ node, out }) => {
+    const row = document.createElement('label');
+    row.className = 'ws-check-row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.nodeId = node.id;
+    cb.dataset.port = out.slot;
+    cb.dataset.kind = out.kind;
+    const sourceName = `${NODE_SPECS[node.type].title} (${node.id})`;
+    const code = document.createElement('code');
+    code.textContent = `${sourceName} · ${out.label}`;
+    const kindBadge = document.createElement('span');
+    kindBadge.className = 'ws-kind-badge';
+    kindBadge.textContent = out.kind;
+    const slotInput = document.createElement('input');
+    slotInput.type = 'text';
+    slotInput.className = 'ws-slot-input';
+    slotInput.placeholder = 'slot';
+    slotInput.value = slugify(out.slot || 'output') || 'output';
+    slotInput.addEventListener('input', () => { slotInput.value = slugify(slotInput.value); });
+    cb.addEventListener('change', () => { slotInput.disabled = !cb.checked; });
+    slotInput.disabled = true;
+    row.append(cb, code, kindBadge, slotInput);
+    host.appendChild(row);
+  });
+}
+
+function renderSubWfInputs() {
+  const host = document.getElementById('subWfInputs');
+  if (!host) return;
+  host.replaceChildren();
+  const candidates = [];
+  state.nodes.forEach(node => {
+    const spec = NODE_SPECS[node.type];
+    (spec.fields || []).forEach(field => {
+      if (field.secret) return;
+      if (['upload','password'].includes(field.type)) return;
+      candidates.push({ node, field });
+    });
+  });
+  if (!candidates.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No editable fields to expose as inputs.';
+    host.appendChild(empty);
+    return;
+  }
+  candidates.forEach(({ node, field }) => {
+    const row = document.createElement('label');
+    row.className = 'ws-check-row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.nodeId = node.id;
+    cb.dataset.field = field.key;
+    const kindMap = {
+      text: 'text', textarea: 'text', number: 'number', boolean: 'boolean',
+      select: 'text', model: 'model',
+    };
+    cb.dataset.kind = kindMap[field.type] || 'text';
+    const sourceName = `${NODE_SPECS[node.type].title} (${node.id})`;
+    const code = document.createElement('code');
+    code.textContent = `${sourceName} · ${field.label}`;
+    const kindBadge = document.createElement('span');
+    kindBadge.className = 'ws-kind-badge';
+    kindBadge.textContent = cb.dataset.kind;
+    const slotInput = document.createElement('input');
+    slotInput.type = 'text';
+    slotInput.className = 'ws-slot-input';
+    slotInput.placeholder = 'slot';
+    slotInput.value = slugify(field.key || 'input') || 'input';
+    slotInput.addEventListener('input', () => { slotInput.value = slugify(slotInput.value); });
+    slotInput.disabled = true;
+    cb.addEventListener('change', () => { slotInput.disabled = !cb.checked; });
+    row.append(cb, code, kindBadge, slotInput);
+    host.appendChild(row);
+  });
+}
+
+async function saveSubWorkflow() {
+  const nameInput = document.getElementById('subWfName');
+  const idInput = document.getElementById('subWfId');
+  const errEl = document.getElementById('subWfError');
+  errEl.textContent = '';
+  const name = nameInput.value.trim();
+  const id = slugify(idInput.value.trim() || name);
+  if (!name) { errEl.textContent = 'Name is required.'; return; }
+  if (!id) { errEl.textContent = 'Id is required.'; return; }
+
+  const inputs = [];
+  document.querySelectorAll('#subWfInputs input[type=checkbox]:checked').forEach(cb => {
+    const slotInput = cb.parentElement.querySelector('.ws-slot-input');
+    const slot = slugify(slotInput?.value || '');
+    if (!slot) return;
+    inputs.push({
+      slot,
+      label: slot,
+      kind: cb.dataset.kind,
+      node_id: cb.dataset.nodeId,
+      field: cb.dataset.field,
+      required: false,
+    });
+  });
+  const outputs = [];
+  document.querySelectorAll('#subWfOutputs input[type=checkbox]:checked').forEach(cb => {
+    const slotInput = cb.parentElement.querySelector('.ws-slot-input');
+    const slot = slugify(slotInput?.value || '');
+    if (!slot) return;
+    outputs.push({
+      slot,
+      label: slot,
+      kind: cb.dataset.kind,
+      node_id: cb.dataset.nodeId,
+      port: cb.dataset.port,
+    });
+  });
+
+  if (!outputs.length) { errEl.textContent = 'Pick at least one output to expose.'; return; }
+
+  // Detect editor-mode prompt/image inputs by matching slot names against the
+  // editor's well-known input aliases.
+  const editorEnabled = !!document.getElementById('subWfEditor').checked;
+  inputs.forEach(inp => {
+    if (inp.slot && !inp.map_editor_input) {
+      const aliases = ['prompt', 'negative_prompt', 'init_image_id', 'mask_image_id', 'seed', 'width', 'height',
+                       'num_inference_steps', 'guidance_scale', 'strength', 'sampler'];
+      if (aliases.includes(inp.slot)) inp.map_editor_input = inp.slot;
+    }
+  });
+
+  const payload = {
+    id,
+    name,
+    description: document.getElementById('subWfDesc')?.value || '',
+    definition: buildSubmission(),
+    inputs,
+    outputs,
+    editor: { enabled: editorEnabled },
+  };
+
+  const btn = document.getElementById('subWfSave');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    const resp = await fetch('/v1/subworkflows', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+    showToast(`Sub-workflow “${data.name}” saved as node subworkflow_${data.id}.`, 'success', 4500);
+    document.getElementById('subWfModal').hidden = true;
+    // Refresh node catalog so the new node appears in the palette immediately.
+    await loadNodeSpecs();
+    renderAll();
+  } catch (error) {
+    errEl.textContent = error.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Save sub-workflow';
+  }
+}
+
+function bindSubWfEvents() {
+  document.getElementById('saveSubWfBtn')?.addEventListener('click', openSubWfModal);
+  document.getElementById('subWfClose')?.addEventListener('click', () => {
+    document.getElementById('subWfModal').hidden = true;
+  });
+  document.getElementById('subWfCancel')?.addEventListener('click', () => {
+    document.getElementById('subWfModal').hidden = true;
+  });
+  document.getElementById('subWfSave')?.addEventListener('click', saveSubWorkflow);
+  document.getElementById('subWfModal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'subWfModal') e.target.hidden = true;
+  });
+}
+
 function renderInspector() {
-    const node = getNode(state.selectedId);
-    els.inspector.replaceChildren();
-    const heading = document.createElement('h2');
-    heading.className = 'ws-section-title';
-    heading.textContent = 'Inspector';
-    els.inspector.appendChild(heading);
+  const node = getNode(state.selectedId);
+  els.inspector.replaceChildren();
+  const heading = document.createElement('h2');
+  heading.className = 'ws-section-title';
+  heading.textContent = 'Inspector';
+  els.inspector.appendChild(heading);
     if (!node) {
         const empty = document.createElement('div');
         empty.className = 'inspector-empty';
@@ -2044,6 +2380,8 @@ function bindEvents() {
         if (THEMES.has(theme)) applyTheme(theme, false);
     });
     els.nodeSearch.addEventListener('input', renderPalette);
+    els.emptyAddPrompt?.addEventListener('click', () => createNode('text_prompt'));
+    els.emptySeed?.addEventListener('click', () => { seedWorkflow(); requestAnimationFrame(fitView); });
     els.reloadNodesBtn.addEventListener('click', reloadNodes);
     els.runBtn.addEventListener('click', runWorkflow);
     els.cancelBtn.addEventListener('click', cancelJob);
@@ -2095,11 +2433,14 @@ function bindEvents() {
     });
 
     els.canvas.addEventListener('pointerdown', event => {
-        if (event.target !== els.canvas && event.target !== els.world && event.target !== els.edges) return;
+        const onBackdrop = event.target === els.canvas || event.target === els.world || event.target === els.edges;
+        if (!spaceHeld && !onBackdrop) return;
         if (event.button !== 0 && event.button !== 1) return;
         cancelConnection(false);
-        state.selectedId = null;
-        renderNodes(); renderInspector();
+        if (!spaceHeld) {
+            state.selectedId = null;
+            renderNodes(); renderInspector();
+        }
         state.panning = { startX: event.clientX, startY: event.clientY, panX: state.panX, panY: state.panY };
         els.canvas.classList.add('panning');
         event.preventDefault();
@@ -2111,15 +2452,36 @@ function bindEvents() {
     document.addEventListener('pointermove', handlePointerMove);
     document.addEventListener('pointerup', handlePointerUp);
     document.addEventListener('keydown', event => {
+        const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+        if (event.key === ' ' && !typing && !spaceHeld) {
+            spaceHeld = true;
+            els.canvas.classList.add('space-pan');
+            event.preventDefault();
+        }
         if (event.key === 'Escape') {
             cancelConnection();
             els.resultOverlay.hidden = true;
+            if (state.selectedId) {
+                state.selectedId = null;
+                renderNodes();
+                renderInspector();
+            }
         }
-        if ((event.key === 'Delete' || event.key === 'Backspace') && state.selectedId &&
-            !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+        if ((event.ctrlKey || event.metaKey) && (event.key === 'f' || event.key === 'F') && !typing) {
+            event.preventDefault();
+            els.nodeSearch.focus();
+            els.nodeSearch.select();
+        }
+        if ((event.key === 'Delete' || event.key === 'Backspace') && state.selectedId && !typing) {
             event.preventDefault(); removeNode(state.selectedId);
         }
         if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); runWorkflow(); }
+    });
+    document.addEventListener('keyup', event => {
+        if (event.key === ' ') {
+            spaceHeld = false;
+            els.canvas.classList.remove('space-pan');
+        }
     });
     window.addEventListener('resize', scheduleEdges);
 }
@@ -2127,6 +2489,7 @@ function bindEvents() {
 async function init() {
     cacheDom();
     initTheme();
+    bindSubWfEvents();
     try { els.apiKeyInput.value = localStorage.getItem(API_KEY_STORAGE) || ''; } catch {}
     const toggleApiKey = document.getElementById('toggleApiKey');
     toggleApiKey.addEventListener('click', () => {

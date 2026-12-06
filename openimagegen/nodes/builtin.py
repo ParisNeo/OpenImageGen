@@ -156,6 +156,71 @@ class Img2ImgNode(GenerationNode):
     )
 
 @registry.register
+class ControlNetNode(BaseWorkflowNode):
+    spec = NodeSpec(
+        type="controlnet", title="ControlNet", category="Generation", icon="🎛", color="#db2777",
+        description=(
+            "Condition diffusion on a control image (canny, depth, pose, lineart, …). "
+            "Connect this node AFTER the Sampler: it augments the generation params. "
+            "The control image must come from a Load Image node (or a direct upload), "
+            "not from an image-transform chain."
+        ),
+        inputs=[
+            NodePort(slot="params", label="generation params", kind="params", required=True),
+            NodePort(slot="image", label="control image", kind="image", required=True),
+        ],
+        outputs=[NodePort(slot="params", label="generation params", kind="params")],
+        fields=[
+            NodeField(
+                key="controlnet_model", label="ControlNet model (HF repo)", type="text",
+                required=True, placeholder="xinsir/controlnet-canny-sdxl-1.0",
+                help="Hugging Face repository id of an SDXL-compatible ControlNet.",
+            ),
+            NodeField(
+                key="conditioning_scale", label="Conditioning scale", type="number",
+                default=1.0, min=0, max=2, step=0.05,
+            ),
+            NodeField(
+                key="guidance_start", label="Guidance start", type="number",
+                default=0.0, min=0, max=1, step=0.05,
+            ),
+            NodeField(
+                key="guidance_end", label="Guidance end", type="number",
+                default=1.0, min=0, max=1, step=0.05,
+            ),
+        ],
+    )
+
+    def execute(self, params, inputs, context):
+        merged = dict(inputs["params"])
+        image = inputs["image"]
+        if isinstance(image, dict):
+            if image.get("operations"):
+                raise ValueError(
+                    "ControlNet requires a directly uploaded image. "
+                    "Image transforms cannot be applied to control images yet."
+                )
+            image_id = image.get("source")
+        else:
+            image_id = image
+        if not image_id:
+            raise ValueError("ControlNet requires a control image.")
+        model = str(params.get("controlnet_model", "")).strip()
+        if not model:
+            raise ValueError("ControlNet model is required.")
+        start = float(params.get("guidance_start", 0.0))
+        end = float(params.get("guidance_end", 1.0))
+        if start >= end:
+            raise ValueError("Guidance start must be strictly less than guidance end.")
+        merged["controlnet_image_id"] = str(image_id)
+        merged["controlnet_model"] = model
+        merged["controlnet_conditioning_scale"] = float(params.get("conditioning_scale", 1.0))
+        merged["controlnet_guidance_start"] = start
+        merged["controlnet_guidance_end"] = end
+        return {"params": merged}
+
+
+@registry.register
 class TextPrependAppendNode(BaseWorkflowNode):
     spec = NodeSpec(
         type="text_prepend_append", title="Wrap Text", category="Text", icon="🔤", color="#0891b2",
@@ -178,6 +243,9 @@ class TextPrependAppendNode(BaseWorkflowNode):
         return {"text": joiner.join(parts)}
 
 
+
+
+
 @registry.register
 class TextReplaceNode(BaseWorkflowNode):
     spec = NodeSpec(
@@ -198,10 +266,15 @@ class TextReplaceNode(BaseWorkflowNode):
         if not needle:
             raise ValueError("Find text must not be empty.")
         replacement = str(params.get("replace", ""))
+        # The toggle's field key and this lookup MUST share the same name, or the
+        # value never reaches the branch and the option is silently a no-op.
         if params.get("case_sensitive", True):
             return {"text": text.replace(needle, replacement)}
         import re
         return {"text": re.sub(re.escape(needle), replacement, text, flags=re.IGNORECASE)}
+
+
+
 
 
 @registry.register
@@ -295,8 +368,12 @@ class MathNode(BaseWorkflowNode):
     )
 
     def execute(self, params, inputs, context):
-        a = float(inputs.get("a", params.get("a", 0)))
-        b = float(inputs.get("b", params.get("b", 0)))
+        # A wired-but-empty input port arrives as ``None`` — treat that as
+        # "not provided" rather than crashing on ``float(None)``.
+        a_value = inputs.get("a")
+        b_value = inputs.get("b")
+        a = float(params.get("a", 0) if a_value is None else a_value)
+        b = float(params.get("b", 0) if b_value is None else b_value)
         op = params.get("operation", "add")
         if op == "add":
             result = a + b

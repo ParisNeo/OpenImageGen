@@ -78,6 +78,21 @@ points for evaluation, not a guarantee that every prompt will render correctly.
      - 20
      - 4.5
      - Efficient model; the preset requests its bfloat16 weights.
+   * - Tiny-SD
+     - 512×512
+     - 20–30
+     - 6–7
+     - Distilled SD 1.5 UNet (~0.5B); runs on ~4 GB VRAM or CPU.
+   * - SSD-1B
+     - 1024×1024
+     - 25–40
+     - 5–7
+     - Distilled SDXL (~1.3B); ~half a full SDXL checkpoint, 1024px native.
+   * - Sana 600M
+     - 512×512
+     - 20
+     - 4.5
+     - Small, fast 512px Sana variant; great for low-VRAM GPUs.
    * - OpenAI-compatible remote image
      - 1024×1024 by default
      - 1
@@ -96,6 +111,24 @@ The ``openai_image`` adapter calls ``POST /images/generations`` and supports
 both base64 and image-URL responses. The included ``gpt_image_1`` and
 ``dall_e_3`` presets require ``OPENAI_API_KEY`` in the server environment. API
 keys are never stored in model configuration or workflow files.
+
+Small models
+------------
+
+For low-VRAM GPUs or quick iteration, the shipped ``config.toml`` includes three
+lightweight checkpoints that install with nothing more than a ``preload`` /
+``download`` call:
+
+* ``segmind/tiny-sd`` (~0.5B, SD 1.5 family, 512px) — runs on ~4 GB VRAM or CPU.
+* ``segmind/SSD-1B`` (~1.3B, SDXL family, 1024px) — roughly half of a full SDXL
+  checkpoint while keeping SDXL quality.
+* ``Efficient-Large-Model/Sana_600M_512px_diffusers`` (512px) — a small, fast
+  Sana variant.
+
+Add any of them (or your own small checkpoints) as a ``[models.*]`` entry — the
+Diffusers adapters download and run them without extra code. The generation
+profiles automatically use each checkpoint's native resolution, so a 512px small
+model is never upscaled to 1024px.
 
 These models have no local weights: preload is a no-op and they appear as
 available without occupying the Hugging Face cache. They do not support negative

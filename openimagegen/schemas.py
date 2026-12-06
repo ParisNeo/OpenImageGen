@@ -39,6 +39,17 @@ class ImageGenerationRequest(BaseModel):
     seed: Optional[int] = Field(None, ge=0)
     num_images_per_prompt: Optional[int] = Field(None, gt=0, le=8)
     loras: List[LoRARequest] = Field(default_factory=list, max_length=8)
+    controlnet_image_id: Optional[str] = Field(
+        None, max_length=64,
+        description="Upload ID of the ControlNet conditioning image (see POST /upload).",
+    )
+    controlnet_model: Optional[str] = Field(
+        None, max_length=512,
+        description="Hugging Face repository id of an SDXL-compatible ControlNet model.",
+    )
+    controlnet_conditioning_scale: float = Field(1.0, ge=0.0, le=2.0)
+    controlnet_guidance_start: float = Field(0.0, ge=0.0, le=1.0)
+    controlnet_guidance_end: float = Field(1.0, ge=0.0, le=1.0)
 
     @field_validator("width", "height")
     @classmethod
@@ -46,6 +57,20 @@ class ImageGenerationRequest(BaseModel):
         if value is not None and value % 8 != 0:
             raise ValueError("Image dimensions must be divisible by 8.")
         return value
+
+    @model_validator(mode="after")
+    def validate_controlnet(self) -> "ImageGenerationRequest":
+        if self.controlnet_image_id:
+            if not self.controlnet_model:
+                raise ValueError(
+                    "controlnet_model is required when controlnet_image_id is provided."
+                )
+            if self.controlnet_guidance_start >= self.controlnet_guidance_end:
+                raise ValueError(
+                    "controlnet_guidance_start must be strictly less than "
+                    "controlnet_guidance_end."
+                )
+        return self
 
 
 class ImageToImageRequest(ImageGenerationRequest):

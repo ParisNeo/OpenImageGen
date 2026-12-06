@@ -11,6 +11,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, cast
 
+import torch
 from PIL import Image
 
 logger = logging.getLogger("OpenImageGen.models.base")
@@ -78,18 +79,32 @@ class BaseModelAdapter(ABC):
         )  # type: ignore[call-overload,arg-type]
 
     def apply_optimizations(self, pipeline: Any, device: Any) -> Any:
-        if device.type == "cuda":
-            if hasattr(pipeline, "enable_model_cpu_offload"):
-                try:
-                    pipeline.enable_model_cpu_offload()
-                    logger.info(f"[{self.type_name}] Enabled model CPU offload.")
-                    return pipeline
-                except Exception as e:
-                    logger.warning(f"[{self.type_name}] CPU offload failed: {e}")
+        """Place the pipeline on ``device``, offloading to CPU only if it must.
+
+        Moving the full pipeline to the GPU is dramatically faster than CPU
+        offload, which shuttles layers over PCIe on every denoising step (the
+        difference between seconds and minutes per image for large models).
+        We therefore try full-GPU residency first and only fall back to
+        ``enable_model_cpu_offload`` when the model genuinely does not fit.
+        """
+        if device.type != "cuda":
             pipeline.to(device)
-        else:
+            return pipeline
+
+        try:
             pipeline.to(device)
-        return pipeline
+            logger.info(f"[{self.type_name}] Pipeline resident on {device} (full GPU).")
+            return pipeline
+        except (RuntimeError, torch.cuda.OutOfMemoryError) as error:
+            if not hasattr(pipeline, "enable_model_cpu_offload"):
+                raise
+            logger.warning(
+                f"[{self.type_name}] Full-GPU placement failed ({error}); "
+                "falling back to CPU offload (slower, layers streamed per step)."
+            )
+            torch.cuda.empty_cache()
+            pipeline.enable_model_cpu_offload()
+            return pipeline
 
     def supports_param(self, param_name: str) -> bool:
         return param_name in {
@@ -116,6 +131,10 @@ class BaseModelAdapter(ABC):
     def supports_lora(self) -> bool:
         """Whether the underlying diffusers pipeline implements LoRA hooks."""
         return True
+
+    def supports_controlnet(self) -> bool:
+        """Whether the adapter can drive a ControlNet conditioning pipeline."""
+        return False
 
     def generate_inpainting(
         self,

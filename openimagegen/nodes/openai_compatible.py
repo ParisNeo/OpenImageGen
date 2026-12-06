@@ -10,9 +10,10 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -21,6 +22,18 @@ from .base import BaseWorkflowNode, NodeExecutionContext, NodeField, NodePort, N
 from .registry import get_node_registry
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+# Reasoning-tuned chat models (Qwen3, DeepSeek-R1, gpt-oss, ...) leak chain-of-
+# thought even when told to "return only the prompt". CLIP only reads 77 tokens,
+# so these wrappers must be stripped before the text reaches the pipeline.
+_THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*|\s*```\s*$", re.MULTILINE)
+_PROMPT_KEYS = ("prompt", "positive_prompt", "image_prompt", "text", "output", "description")
+# Earliest markers of trailing JSON/reasoning debris in an unparseable reply.
+_DEBRIS_MARKERS = (
+    '"}', '", "thought"', '", "reasoning"', '", "analysis"',
+    '"thought":', '"reasoning":', '"analysis":',
+)
 
 class _NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -106,6 +119,67 @@ def list_remote_models(params: Dict[str, Any]) -> list[str]:
     if not models:
         raise ValueError("The remote server returned no models.")
     return models
+
+
+def _first_json_object(text: str) -> Optional[str]:
+    """Return the outermost ``{...}`` slice, or ``None`` when absent."""
+    start = text.find("{")
+    end = text.rfind("}")
+    return text[start:end + 1] if start != -1 and end > start else None
+
+
+# CLIP's text encoder only reads the first 77 tokens. English prose averages
+# ~1.4 tokens per word, so ~55 words is a safe, tokenizer-free ceiling. CLIP
+# weights early tokens most, so we keep the front and trim the tail.
+_CLIP_MAX_WORDS = 55
+_CLAUSE_BOUNDARIES = (", ", ". ", "; ", " - ")
+
+
+def _truncate_for_clip(text: str) -> str:
+    """Trim an over-long prompt to roughly CLIP's 77-token budget.
+
+    The cut is nudged back to the nearest clause boundary so the result never
+    ends mid-phrase. Prompts already within budget are returned unchanged.
+    """
+    words = text.split()
+    if len(words) <= _CLIP_MAX_WORDS:
+        return text
+    clipped = " ".join(words[:_CLIP_MAX_WORDS])
+    boundary = max(clipped.rfind(token) for token in _CLAUSE_BOUNDARIES)
+    if boundary > 0:
+        clipped = clipped[:boundary]
+    return clipped.strip().rstrip(",;.-")
+
+
+def _clean_prompt_text(text: str) -> str:
+    """Reduce an LLM reply to the bare image prompt.
+
+    Strips ``<think>`` reasoning blocks, Markdown code fences, and JSON
+    envelopes such as ``{"thought": "...", "prompt": "..."}`` that reasoning
+    models emit despite the "return only the prompt" instruction. Only the
+    actual prompt survives, so CLIP's 77-token budget is not wasted on braces
+    or chain-of-thought prose.
+    """
+    stripped = _THINK_BLOCK.sub("", text).strip()
+    unfenced = _CODE_FENCE.sub("", stripped).strip()
+    for candidate in (unfenced, _first_json_object(unfenced)):
+        if not candidate:
+            continue
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            for key in _PROMPT_KEYS:
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    return _truncate_for_clip(value.strip())
+    # Unparseable fallback (e.g. the opening brace was already consumed by a
+    # truncated streaming response): cut at the earliest debris marker so
+    # trailing ``"}", "thought": "..."`` never reaches the diffusion pipeline.
+    cut = min((idx for idx in (unfenced.find(m) for m in _DEBRIS_MARKERS) if idx != -1), default=-1)
+    residue = unfenced[:cut].rstrip() if cut != -1 else unfenced
+    return _truncate_for_clip(residue or unfenced or stripped)
 
 
 def _content_text(content: Any) -> str:
@@ -197,7 +271,7 @@ def chat_completion(
         raise ValueError("Prompt LLM returned an invalid chat-completion response.") from error
     if not text:
         raise ValueError("Prompt LLM returned an empty response.")
-    return text
+    return _clean_prompt_text(text)
 
 @get_node_registry().register
 class OpenAICompatibleNode(BaseWorkflowNode):
@@ -294,6 +368,7 @@ class OpenAICompatibleNode(BaseWorkflowNode):
             raise ValueError("Remote response is not a valid OpenAI chat-completion response.") from error
         if not text:
             raise ValueError("Remote model returned empty text.")
+        text = _clean_prompt_text(text)
         context.report(90, f"Remote model returned {len(text)} characters.")
         return {"text": text}
 
