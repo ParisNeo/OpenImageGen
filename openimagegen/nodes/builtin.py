@@ -155,8 +155,18 @@ class Img2ImgNode(GenerationNode):
         fields=[NodeField(key="strength", label="Strength", type="number", default=.75, min=.1, max=1, step=.05), *GENERATION_FIELDS],
     )
 
+
 @registry.register
 class ControlNetNode(BaseWorkflowNode):
+    _PRESET_MODELS = {
+        "canny": "xinsir/controlnet-canny-sdxl-1.0",
+        "depth": "xinsir/controlnet-depth-sdxl-1.0",
+        "pose": "xinsir/controlnet-openpose-sdxl-1.0",
+        "scribble": "xinsir/controlnet-scribble-sdxl-1.0",
+        "tile": "xinsir/controlnet-tile-sdxl-1.0",
+        "union": "xinsir/controlnet-union-sdxl-1.0",
+    }
+
     spec = NodeSpec(
         type="controlnet", title="ControlNet", category="Generation", icon="🎛", color="#db2777",
         description=(
@@ -172,9 +182,21 @@ class ControlNetNode(BaseWorkflowNode):
         outputs=[NodePort(slot="params", label="generation params", kind="params")],
         fields=[
             NodeField(
-                key="controlnet_model", label="ControlNet model (HF repo)", type="text",
-                required=True, placeholder="xinsir/controlnet-canny-sdxl-1.0",
-                help="Hugging Face repository id of an SDXL-compatible ControlNet.",
+                key="control_type", label="Control type", type="select", default="canny",
+                options=[
+                    {"value": "canny", "label": "Canny · edges"},
+                    {"value": "depth", "label": "Depth · structure"},
+                    {"value": "pose", "label": "Pose · OpenPose skeleton"},
+                    {"value": "scribble", "label": "Scribble · rough sketch"},
+                    {"value": "tile", "label": "Tile · detail/upscale"},
+                    {"value": "union", "label": "Union · multi-type (SDXL)"},
+                ],
+                help="Picks the matching SDXL ControlNet checkpoint automatically.",
+            ),
+            NodeField(
+                key="controlnet_model", label="Custom ControlNet model (HF repo)", type="text",
+                placeholder="xinsir/controlnet-canny-sdxl-1.0",
+                help="Optional override. Leave empty to use the checkpoint implied by the control type.",
             ),
             NodeField(
                 key="conditioning_scale", label="Conditioning scale", type="number",
@@ -207,7 +229,12 @@ class ControlNetNode(BaseWorkflowNode):
             raise ValueError("ControlNet requires a control image.")
         model = str(params.get("controlnet_model", "")).strip()
         if not model:
-            raise ValueError("ControlNet model is required.")
+            control_type = str(params.get("control_type", "canny")).strip().lower()
+            model = self._PRESET_MODELS.get(control_type, "")
+            if not model:
+                raise ValueError(
+                    f"Unknown control type '{control_type}'. Choose a preset or supply a model repo."
+                )
         start = float(params.get("guidance_start", 0.0))
         end = float(params.get("guidance_end", 1.0))
         if start >= end:
@@ -218,6 +245,7 @@ class ControlNetNode(BaseWorkflowNode):
         merged["controlnet_guidance_start"] = start
         merged["controlnet_guidance_end"] = end
         return {"params": merged}
+
 
 
 @registry.register

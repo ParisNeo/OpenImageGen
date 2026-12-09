@@ -271,6 +271,46 @@ textarea.inspector-input { min-height: 80px; resize: vertical; }
 .ws-toast { padding: 10px 13px; border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); border-radius: 7px; background: #1b232deF; box-shadow: var(--shadow); font-size: 12px; }
 .ws-toast.error { border-left-color: var(--danger); }
 .ws-toast.warning { border-left-color: var(--warning); }
+.project-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 12px;
+}
+.project-grid[hidden] { display: none !important; }
+.project-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--panel-2);
+    cursor: pointer;
+    transition: border-color .15s, transform .1s, box-shadow .15s;
+}
+.project-card:hover {
+    border-color: var(--accent);
+    transform: translateY(-1px);
+    box-shadow: 0 6px 18px #0006;
+}
+.project-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px #10b98128; }
+.project-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.project-card-title {
+    font-size: 13px; font-weight: 700; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+}
+.project-card-badge {
+    flex: 0 0 auto; padding: 1px 6px; border-radius: 4px; background: var(--input);
+    color: var(--accent); font-size: 9px; font-weight: 700; letter-spacing: .03em;
+}
+.project-card-desc {
+    color: var(--muted); font-size: 11px; line-height: 1.45;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; min-height: 16px;
+}
+.project-card-meta { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 10px; }
+.project-card-actions { display: flex; gap: 6px; margin-top: 2px; }
+.project-card-actions .btn { min-height: 26px; padding: 3px 8px; font-size: 10px; flex: 1; }
 :root {
     color-scheme: dark;
     --panel-alpha: #11161cf2;
@@ -403,6 +443,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
                 <option value="nebula-dark">Nebula · Dark</option>
                 <option value="nebula-light">Nebula · Light</option>
             </select>
+            <button class="btn" id="projectsBtn" title="Browse and manage saved workflow projects">Projects</button>
             <button class="btn" id="loadBtn">Load</button>
             <button class="btn" id="saveBtn">Save</button>
             <button class="btn" id="arrangeBtn">Arrange</button>
@@ -472,6 +513,31 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     <div class="ws-result-actions" id="resultActions"></div>
 </div>
 <div class="ws-toasts" id="toasts" aria-live="polite"></div>
+
+<!-- Workflow project browser: card grid with create/open/save/delete -->
+<div class="ws-modal-overlay" id="projectsModal" hidden role="dialog" aria-modal="true" aria-labelledby="projectsTitle">
+  <div class="ws-modal" style="width:min(920px,100%)">
+    <header class="ws-modal-header">
+      <h2 id="projectsTitle">Workflow projects</h2>
+      <button class="btn" type="button" id="projectsClose">✕</button>
+    </header>
+    <div class="ws-modal-body">
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:14px">
+        <input id="projectSearch" type="text" placeholder="Search projects…" style="flex:1;background:var(--input);border:1px solid var(--border);border-radius:6px;padding:8px 10px;color:var(--text);font-size:12px">
+        <button class="btn btn-primary" type="button" id="projectNew">＋ New project</button>
+      </div>
+      <div id="projectGrid" class="project-grid"></div>
+      <div id="projectEmpty" class="inspector-empty" hidden style="padding:28px 6px">
+        No projects yet. Click “New project” to save the current workflow as a project card.
+      </div>
+      <div id="projectError" style="color:var(--danger);font-size:12px;margin-top:10px"></div>
+    </div>
+    <footer class="ws-modal-footer">
+      <span style="color:var(--dim);font-size:11px;flex:1">Projects are stored on the server and shared across sessions.</span>
+      <button class="btn" type="button" id="projectSaveCurrent">Save current as project</button>
+    </footer>
+  </div>
+</div>
 
 <!-- Sub-workflow save modal -->
 <div class="ws-modal-overlay" id="subWfModal" hidden role="dialog" aria-modal="true" aria-labelledby="subWfTitle">
@@ -616,8 +682,10 @@ let NODE_SPECS = {
     }
 };
 
+const PROJECT_STORAGE_KEY = 'oig_current_project_v1';
 const state = {
     nodes: [], models: [], selectedId: null, nodeCatalog: [],
+    currentProjectId: null, projects: [],
     panX: 0, panY: 0, zoom: 1,
     dragging: null, panning: null, connecting: null,
     currentJobId: null, websocket: null, pollTimer: null, pollInFlight: false,
@@ -1843,6 +1911,244 @@ async function saveSubWorkflow() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Workflow projects: server-persisted named workflow documents (card CRUD)
+// ---------------------------------------------------------------------------
+function rememberCurrentProject(projectId) {
+  state.currentProjectId = projectId || null;
+  try {
+    if (projectId) localStorage.setItem(PROJECT_STORAGE_KEY, projectId);
+    else localStorage.removeItem(PROJECT_STORAGE_KEY);
+  } catch {}
+}
+
+function recallCurrentProject() {
+  try { return localStorage.getItem(PROJECT_STORAGE_KEY) || null; } catch { return null; }
+}
+
+function formatProjectDate(seconds) {
+  if (!seconds) return '';
+  try {
+    return new Date(seconds * 1000).toLocaleString(undefined, {
+      year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    });
+  } catch { return ''; }
+}
+
+async function openProjectsModal() {
+  const modal = document.getElementById('projectsModal');
+  if (!modal) return;
+  document.getElementById('projectError').textContent = '';
+  document.getElementById('projectSearch').value = '';
+  modal.hidden = false;
+  await refreshProjects();
+}
+
+async function refreshProjects() {
+  const grid = document.getElementById('projectGrid');
+  const empty = document.getElementById('projectEmpty');
+  const errorEl = document.getElementById('projectError');
+  if (!grid) return;
+  errorEl.textContent = '';
+  try {
+    const result = await apiFetch('/v1/workflow-projects');
+    state.projects = result.projects || [];
+  } catch (error) {
+    state.projects = [];
+    errorEl.textContent = `Could not load projects: ${error.message}`;
+  }
+  renderProjectCards();
+}
+
+function renderProjectCards() {
+  const grid = document.getElementById('projectGrid');
+  const empty = document.getElementById('projectEmpty');
+  if (!grid) return;
+  const query = (document.getElementById('projectSearch')?.value || '').trim().toLowerCase();
+  const visible = state.projects.filter(project =>
+    !query || `${project.name} ${project.description}`.toLowerCase().includes(query)
+  );
+  grid.replaceChildren();
+  empty.hidden = visible.length > 0;
+  grid.hidden = visible.length === 0;
+  visible.forEach(project => grid.appendChild(buildProjectCard(project)));
+}
+
+function buildProjectCard(project) {
+  const card = document.createElement('article');
+  card.className = `project-card${project.id === state.currentProjectId ? ' active' : ''}`;
+  card.dataset.projectId = project.id;
+
+  const head = document.createElement('div');
+  head.className = 'project-card-head';
+  const title = document.createElement('span');
+  title.className = 'project-card-title';
+  title.textContent = project.name || project.id;
+  title.title = project.name || project.id;
+  const badge = document.createElement('span');
+  badge.className = 'project-card-badge';
+  badge.textContent = `${project.node_count || 0} nodes`;
+  head.append(title, badge);
+
+  const desc = document.createElement('div');
+  desc.className = 'project-card-desc';
+  desc.textContent = project.description || 'No description.';
+
+  const meta = document.createElement('div');
+  meta.className = 'project-card-meta';
+  meta.textContent = project.updated_at ? `Updated ${formatProjectDate(project.updated_at)}` : '';
+
+  const actions = document.createElement('div');
+  actions.className = 'project-card-actions';
+  const openBtn = document.createElement('button');
+  openBtn.className = 'btn btn-primary';
+  openBtn.type = 'button';
+  openBtn.textContent = 'Open';
+  openBtn.addEventListener('click', event => { event.stopPropagation(); openProject(project.id); });
+  const saveBtn = document.createElement('button');
+  saveBtn.className = 'btn';
+  saveBtn.type = 'button';
+  saveBtn.textContent = 'Overwrite';
+  saveBtn.title = 'Save the current editor workflow into this project';
+  saveBtn.addEventListener('click', event => { event.stopPropagation(); saveCurrentIntoProject(project.id); });
+  const deleteBtn = document.createElement('button');
+  deleteBtn.className = 'btn btn-danger';
+  deleteBtn.type = 'button';
+  deleteBtn.textContent = 'Delete';
+  deleteBtn.addEventListener('click', event => { event.stopPropagation(); deleteProjectCard(project.id, project.name); });
+  actions.append(openBtn, saveBtn, deleteBtn);
+
+  card.append(head, desc, meta, actions);
+  card.addEventListener('dblclick', () => openProject(project.id));
+  return card;
+}
+
+async function openProject(projectId) {
+  const errorEl = document.getElementById('projectError');
+  errorEl.textContent = '';
+  try {
+    const project = await apiFetch(`/v1/workflow-projects/${encodeURIComponent(projectId)}`);
+    const data = normalizeWorkflow(project.workflow || {});
+    state.nodes = data.nodes;
+    restoreBrowserNodeSecrets();
+    state.selectedId = null;
+    state.generatedImageUrls = [];
+    state.nodeResults = {};
+    state.jobSnapshot = null;
+    state.runningNodeIds.clear();
+    els.workflowName.value = data.name || project.name || 'untitled_workflow';
+    if (data.viewport) {
+      state.panX = Number(data.viewport.panX) || 0;
+      state.panY = Number(data.viewport.panY) || 0;
+      state.zoom = Math.max(.25, Math.min(2, Number(data.viewport.zoom) || 1));
+    }
+    rememberCurrentProject(projectId);
+    renderAll();
+    requestAnimationFrame(fitView);
+    scheduleSave();
+    document.getElementById('projectsModal').hidden = true;
+    showToast(`Opened project “${project.name || projectId}”.`, 'success');
+  } catch (error) {
+    errorEl.textContent = `Could not open project: ${error.message}`;
+    showToast(`Could not open project: ${error.message}`, 'error', 6000);
+  }
+}
+
+function projectPayloadFromEditor(name, description) {
+  return {
+    name: name || els.workflowName.value.trim() || 'untitled_workflow',
+    description: description || '',
+    workflow: serializeWorkflow(true, false),
+  };
+}
+
+async function saveNewProject() {
+  const errorEl = document.getElementById('projectError');
+  errorEl.textContent = '';
+  const suggested = els.workflowName.value.trim() || 'untitled_workflow';
+  const name = (prompt('Project name:', suggested) || '').trim();
+  if (!name) return;
+  const description = (prompt('Project description (optional):', '') || '').trim();
+  const payload = projectPayloadFromEditor(name, description);
+  payload.id = slugify(name) || undefined;
+  try {
+    const created = await apiFetch('/v1/workflow-projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    rememberCurrentProject(created.id);
+    els.workflowName.value = created.name || name;
+    scheduleSave();
+    await refreshProjects();
+    showToast(`Project “${created.name}” created.`, 'success');
+  } catch (error) {
+    errorEl.textContent = `Could not create project: ${error.message}`;
+    showToast(`Could not create project: ${error.message}`, 'error', 6000);
+  }
+}
+
+async function saveCurrentIntoProject(projectId) {
+  const errorEl = document.getElementById('projectError');
+  errorEl.textContent = '';
+  const existing = state.projects.find(project => project.id === projectId);
+  const payload = projectPayloadFromEditor(
+    existing?.name || els.workflowName.value.trim(),
+    existing?.description || ''
+  );
+  try {
+    const saved = await apiFetch(`/v1/workflow-projects/${encodeURIComponent(projectId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    rememberCurrentProject(saved.id);
+    els.workflowName.value = saved.name || els.workflowName.value;
+    scheduleSave();
+    await refreshProjects();
+    showToast(`Saved into project “${saved.name}”.`, 'success');
+  } catch (error) {
+    errorEl.textContent = `Could not save project: ${error.message}`;
+    showToast(`Could not save project: ${error.message}`, 'error', 6000);
+  }
+}
+
+async function saveCurrentAsProject() {
+  if (state.currentProjectId) {
+    const existing = state.projects.find(project => project.id === state.currentProjectId);
+    if (existing) return saveCurrentIntoProject(state.currentProjectId);
+  }
+  return saveNewProject();
+}
+
+async function deleteProjectCard(projectId, name) {
+  const errorEl = document.getElementById('projectError');
+  errorEl.textContent = '';
+  if (!confirm(`Delete project “${name || projectId}”? This cannot be undone.`)) return;
+  try {
+    await apiFetch(`/v1/workflow-projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
+    if (state.currentProjectId === projectId) rememberCurrentProject(null);
+    await refreshProjects();
+    showToast('Project deleted.', 'success');
+  } catch (error) {
+    errorEl.textContent = `Could not delete project: ${error.message}`;
+    showToast(`Could not delete project: ${error.message}`, 'error', 6000);
+  }
+}
+
+function bindProjectEvents() {
+  document.getElementById('projectsBtn')?.addEventListener('click', openProjectsModal);
+  document.getElementById('projectsClose')?.addEventListener('click', () => {
+    document.getElementById('projectsModal').hidden = true;
+  });
+  document.getElementById('projectNew')?.addEventListener('click', saveNewProject);
+  document.getElementById('projectSaveCurrent')?.addEventListener('click', saveCurrentAsProject);
+  document.getElementById('projectSearch')?.addEventListener('input', renderProjectCards);
+  document.getElementById('projectsModal')?.addEventListener('click', event => {
+    if (event.target.id === 'projectsModal') event.target.hidden = true;
+  });
+}
+
 function bindSubWfEvents() {
   document.getElementById('saveSubWfBtn')?.addEventListener('click', openSubWfModal);
   document.getElementById('subWfClose')?.addEventListener('click', () => {
@@ -2397,6 +2703,12 @@ function seedWorkflow() {
 }
 
 function applyTheme(theme, persist = true) {
+    // Delegate to the shared theme engine when present so every page uses the
+    // same palette set and persistence key. Fall back to the local 4-theme set.
+    if (window.OIGThemes && window.OIGThemes.has(theme)) {
+        window.OIGThemes.apply(theme, persist);
+        return;
+    }
     if (!THEMES.has(theme)) return;
     document.documentElement.dataset.theme = theme;
     els.themeSelect.value = theme;
@@ -2406,6 +2718,12 @@ function applyTheme(theme, persist = true) {
 }
 
 function initTheme() {
+    // The shared engine already injected the palette, applied the saved theme
+    // and populated #themeSelect before first paint — nothing left to do.
+    if (window.OIGThemes) {
+        window.OIGThemes.syncPicker(els.themeSelect);
+        return;
+    }
     let theme = null;
     try { theme = JSON.parse(localStorage.getItem(THEME_KEY) || 'null'); } catch {}
     if (!THEMES.has(theme)) {
@@ -2533,6 +2851,8 @@ async function init() {
     cacheDom();
     initTheme();
     bindSubWfEvents();
+    bindProjectEvents();
+    state.currentProjectId = recallCurrentProject();
     try { els.apiKeyInput.value = localStorage.getItem(API_KEY_STORAGE) || ''; } catch {}
     const toggleApiKey = document.getElementById('toggleApiKey');
     toggleApiKey.addEventListener('click', () => {
@@ -2555,6 +2875,22 @@ async function init() {
     else if (!localStorage.getItem(STORAGE_KEY)) scheduleSave();
     await loadModels();
     requestAnimationFrame(() => restored ? fitView() : resetView());
+    // Restore a saved project if this browser last worked inside one, so the
+    // named project card stays in sync with the editor across reloads.
+    if (state.currentProjectId) {
+        try {
+            const project = await apiFetch(`/v1/workflow-projects/${encodeURIComponent(state.currentProjectId)}`);
+            const data = normalizeWorkflow(project.workflow || {});
+            state.nodes = data.nodes;
+            restoreBrowserNodeSecrets();
+            state.selectedId = null;
+            els.workflowName.value = data.name || project.name || els.workflowName.value;
+            renderAll();
+            requestAnimationFrame(fitView);
+        } catch {
+            rememberCurrentProject(null);
+        }
+    }
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

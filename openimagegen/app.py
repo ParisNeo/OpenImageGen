@@ -26,11 +26,14 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from fastapi import (
+    Cookie,
     Depends,
     FastAPI,
     File,
     Header,
     HTTPException,
+    Request,
+    Response,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -151,6 +154,10 @@ async def _periodic_cleanup() -> None:
                 cleaned = service.cleanup_expired_files()
                 if cleaned:
                     logger.info(f"Periodic cleanup removed {cleaned} expired job(s).")
+            if auth_manager is not None:
+                pruned = auth_manager.cleanup_expired_sessions()
+                if pruned:
+                    logger.info(f"Periodic cleanup removed {pruned} expired session(s).")
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -292,12 +299,21 @@ def _extract_api_token(
     return None
 
 
+# Name of the HttpOnly cookie that carries the long-lived Studio session token.
+SESSION_COOKIE_NAME = "oig_session"
+
+
 def get_current_user(
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     authorization: Optional[str] = Header(None),
+    oig_session: Optional[str] = Cookie(None),
 ) -> UserContext:
-    """Resolve X-API-Key or Authorization: Bearer credentials."""
-    token = _extract_api_token(x_api_key, authorization)
+    """Resolve a session cookie first, then X-API-Key / Authorization: Bearer.
+
+    Session cookies come from the password login flow and are long-lived; API
+    keys remain the credential for headless clients. When auth is disabled the
+    session lookup is skipped so a local single-user install stays frictionless.
+    """
     if auth_manager is None:
         # No auth manager (e.g. early startup / tests): single-user local callers
         # are administrators by default, matching [auth].anonymous_is_admin.
@@ -307,6 +323,11 @@ def get_current_user(
             )
         )
         return UserContext(user_id="anonymous", is_admin=anonymous_admin)
+    if auth_manager.enabled:
+        session_user = auth_manager.resolve_session(oig_session)
+        if session_user is not None:
+            return session_user
+    token = _extract_api_token(x_api_key, authorization)
     return auth_manager.resolve(token)
 
 
@@ -863,6 +884,10 @@ def _sanitized_settings(svc: ImageGenService) -> Dict[str, Any]:
             "enabled": bool(auth_cfg.get("enabled", False)),
             "allow_anonymous": bool(auth_cfg.get("allow_anonymous", True)),
             "anonymous_is_admin": bool(auth_cfg.get("anonymous_is_admin", True)),
+            "session_ttl_days": int(auth_cfg.get("session_ttl_days", 90)),
+            "registration_mode": str(auth_cfg.get("registration_mode", "disabled") or "disabled"),
+            "pending_registrations": auth_manager.list_pending_registrations() if auth_manager else [],
+            "bootstrap_required": auth_manager.bootstrap_required() if auth_manager else False,
             "users": auth_manager.public_users() if auth_manager else [],
             "sso": {
                 "enabled": bool((auth_cfg.get("sso") or {}).get("enabled", False)),
@@ -928,6 +953,251 @@ def _validate_plugin_paths(raw_paths: list) -> list:
     return validated
 
 
+# ---------------------------------------------------------------------------
+# Authentication: first-run bootstrap, password login, long-lived sessions
+# ---------------------------------------------------------------------------
+
+def _set_session_cookie(response: Response, token: str, max_age: int) -> None:
+    """Attach the long-lived session cookie with safe defaults.
+
+    ``httponly`` keeps the token away from JavaScript (XSS hardening);
+    ``samesite=lax`` blocks cross-site POSTs while still allowing normal
+    navigation; ``secure`` is left false so a plain-HTTP localhost dev server
+    works, but browsers only honor it over HTTPS anyway once set behind a proxy.
+    """
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=max_age,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+
+
+@app.post("/v1/auth/bootstrap")
+async def auth_bootstrap(payload: Dict[str, Any]) -> Dict:
+    """First run: create the initial admin (or set its password).
+
+    Only succeeds while no admin password exists, so an already-initialised
+    deployment cannot be hijacked. Also enables auth so the deployment becomes
+    multi-user, then hands back a session cookie so the admin stays logged in.
+    """
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    if not auth_manager.bootstrap_required():
+        raise HTTPException(status_code=409, detail="Bootstrap already completed.")
+    user_id = str(payload.get("user_id", "admin") or "admin").strip() or "admin"
+    password = str(payload.get("password", "") or "")
+    response = Response()
+    try:
+        auth_manager.bootstrap_admin(user_id=user_id, password=password)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    try:
+        save_config(auth_manager.config)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Admin created but config save failed: {error}") from error
+    token = auth_manager.create_session(user_id)
+    try:
+        save_config(auth_manager.config)
+    except Exception:  # noqa: BLE001 - session persistence is best-effort
+        logger.warning("Could not persist bootstrap session to config.", exc_info=True)
+    _set_session_cookie(response, token, auth_manager.session_ttl_seconds)
+    response.body = json.dumps({"user_id": user_id, "is_admin": True, "bootstrapped": True}).encode("utf-8")
+    response.headers["content-type"] = "application/json"
+    return response
+
+
+@app.post("/v1/auth/login")
+async def auth_login(payload: Dict[str, Any]) -> Response:
+    """Password login: exchange credentials for a long-lived session cookie."""
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    user_id = str(payload.get("user_id", "") or "").strip()
+    password = str(payload.get("password", "") or "")
+    if not user_id or not password:
+        raise HTTPException(status_code=400, detail="user_id and password are required.")
+    try:
+        token = auth_manager.login(user_id, password)
+    except HTTPException:
+        raise
+    except KeyError as error:
+        raise HTTPException(status_code=401, detail="Invalid username or password.") from error
+    try:
+        save_config(auth_manager.config)
+    except Exception:  # noqa: BLE001 - persistence is best-effort
+        logger.warning("Could not persist session to config.", exc_info=True)
+    user_ctx = auth_manager.resolve_session(token)
+    response = Response()
+    _set_session_cookie(response, token, auth_manager.session_ttl_seconds)
+    response.body = json.dumps({
+        "user_id": user_id,
+        "is_admin": bool(user_ctx.is_admin) if user_ctx else False,
+    }).encode("utf-8")
+    response.headers["content-type"] = "application/json"
+    return response
+
+
+@app.post("/v1/auth/logout")
+async def auth_logout(oig_session: Optional[str] = Cookie(None)) -> Response:
+    """Clear the session cookie and revoke the token server-side."""
+    if auth_manager is not None and oig_session:
+        auth_manager.revoke_session(oig_session)
+        try:
+            save_config(auth_manager.config)
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not persist session revocation.", exc_info=True)
+    response = Response()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    response.body = json.dumps({"logged_out": True}).encode("utf-8")
+    response.headers["content-type"] = "application/json"
+    return response
+
+
+@app.get("/v1/auth/me")
+async def auth_me(user: UserContext = Depends(get_current_user)) -> Dict:
+    """Return the resolved caller identity (used by the Studio to gate the UI)."""
+    bootstrap_required = (
+        auth_manager.bootstrap_required() if auth_manager else False
+    )
+    registration_mode = "disabled"
+    if auth_manager is not None:
+        registration_mode = auth_manager.registration_mode
+    return {
+        "user_id": user.user_id,
+        "is_admin": user.is_admin,
+        "auth_enabled": bool(auth_manager and auth_manager.enabled),
+        "bootstrap_required": bootstrap_required,
+        "registration_mode": registration_mode,
+        "allow_registration": registration_mode != "disabled"
+        and user.user_id == "anonymous",
+    }
+
+
+@app.post("/v1/auth/password")
+async def auth_set_password(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Change a password. A user may set their own; an admin may set anyone's."""
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    target = str(payload.get("user_id", user.user_id) or user.user_id)
+    if target != user.user_id:
+        _require_admin(user)
+    password = str(payload.get("password", "") or "")
+    try:
+        auth_manager.set_password(target, password)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="User not found.") from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    try:
+        save_config(auth_manager.config)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Password set but config save failed: {error}") from error
+    return {"user_id": target, "password_updated": True}
+
+
+@app.post("/v1/auth/register")
+async def auth_register(payload: Dict[str, Any], request: Request) -> Dict:
+    """Self-service registration, honouring the admin's registration mode.
+
+    Returns ``{"status": "created"|"pending"}``. In ``open`` mode the account is
+    active immediately (the caller is returned a session cookie so they land
+    signed-in). In ``approval`` mode the request is queued for an admin.
+    """
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    user_id = str(payload.get("user_id", "") or "").strip()
+    password = str(payload.get("password", "") or "")
+    if not user_id or not password:
+        raise HTTPException(status_code=400, detail="user_id and password are required.")
+    client_ip = ""
+    if request.client is not None:
+        client_ip = request.client.host or ""
+    try:
+        result = auth_manager.register(user_id, password, request_ip=client_ip)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    try:
+        save_config(auth_manager.config)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Registration saved but config write failed: {error}") from error
+    if result.get("status") == "created":
+        token = auth_manager.create_session(user_id)
+        try:
+            save_config(auth_manager.config)
+        except Exception:  # noqa: BLE001 - best effort
+            logger.warning("Could not persist registration session.", exc_info=True)
+        response = Response()
+        _set_session_cookie(response, token, auth_manager.session_ttl_seconds)
+        response.body = json.dumps(
+            {"status": "created", "user_id": user_id, "is_admin": False}
+        ).encode("utf-8")
+        response.headers["content-type"] = "application/json"
+        return response
+    return result
+
+
+@app.get("/v1/auth/pending")
+async def auth_pending(user: UserContext = Depends(get_current_user)) -> Dict:
+    """Admin: list queued (approval-mode) registration requests."""
+    _require_admin(user)
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    return {"pending": auth_manager.list_pending_registrations()}
+
+
+@app.post("/v1/auth/approve")
+async def auth_approve(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: approve a queued registration, activating the account."""
+    _require_admin(user)
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    request_id = str(payload.get("request_id", "") or "").strip()
+    if not request_id:
+        raise HTTPException(status_code=400, detail="request_id is required.")
+    try:
+        user_id = auth_manager.approve_registration(request_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Registration request not found.") from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    try:
+        save_config(auth_manager.config)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Approved but config save failed: {error}") from error
+    return {"approved": True, "user_id": user_id}
+
+
+@app.post("/v1/auth/reject")
+async def auth_reject(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: reject a queued registration request."""
+    _require_admin(user)
+    if auth_manager is None:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.")
+    request_id = str(payload.get("request_id", "") or "").strip()
+    if not request_id:
+        raise HTTPException(status_code=400, detail="request_id is required.")
+    try:
+        auth_manager.reject_registration(request_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Registration request not found.") from error
+    try:
+        save_config(auth_manager.config)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Rejected but config save failed: {error}") from error
+    return {"rejected": True}
+
+
 @app.get("/v1/settings")
 async def get_settings(user: UserContext = Depends(get_current_user)) -> Dict:
     """Admin: return current editable configuration without secrets."""
@@ -947,12 +1217,18 @@ async def create_user(
     user_id = str(payload.get("user_id", "") or "").strip()
     if not user_id:
         raise HTTPException(status_code=400, detail="user_id is required.")
+    password = payload.get("password")
+    if password is not None and (not isinstance(password, str) or len(password) < 8):
+        raise HTTPException(
+            status_code=400, detail="password must be at least 8 characters when provided."
+        )
     try:
         api_key = auth_manager.create_user(
             user_id=user_id,
             is_admin=bool(payload.get("is_admin", False)),
             max_concurrent_jobs=max(1, int(payload.get("max_concurrent_jobs", 2))),
             quota_per_hour=max(1, int(payload.get("quota_per_hour", 200))),
+            password=password or None,
         )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1042,6 +1318,24 @@ async def update_settings(
                 section["allow_anonymous"] = bool(auth_update["allow_anonymous"])
             if "anonymous_is_admin" in auth_update:
                 section["anonymous_is_admin"] = bool(auth_update["anonymous_is_admin"])
+            if "registration_mode" in auth_update:
+                mode = str(auth_update["registration_mode"] or "").lower()
+                if mode not in ("disabled", "approval", "open"):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="auth.registration_mode must be 'disabled', 'approval', or 'open'.",
+                    )
+                section["registration_mode"] = mode
+            if "session_ttl_days" in auth_update:
+                try:
+                    ttl_days = float(auth_update["session_ttl_days"])
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="auth.session_ttl_days must be a number.")
+                if not 1 <= ttl_days <= 3650:
+                    raise HTTPException(
+                        status_code=400, detail="auth.session_ttl_days must be between 1 and 3650."
+                    )
+                section["session_ttl_days"] = ttl_days
             sso_update = auth_update.get("sso")
             if isinstance(sso_update, dict):
                 sso_section = section.setdefault("sso", {}) or {}
@@ -2185,6 +2479,196 @@ async def submit_workflow(
 
 
 # ---------------------------------------------------------------------------
+# Workflow projects: server-persisted workflow documents with card CRUD.
+# Each project stores a full workflow document (nodes + viewport) so the
+# editor can save/restore named projects instead of a single local draft.
+# ---------------------------------------------------------------------------
+
+_PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _project_dir() -> Path:
+    svc = _require_service()
+    configured = (svc.config.get("projects") or {}).get("dir")
+    if configured:
+        return Path(str(configured)).expanduser().resolve()
+    return (Path.cwd() / "projects").resolve()
+
+
+def _sanitize_project_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="Project id must be a string.")
+    value = value.strip()
+    if not _PROJECT_ID_PATTERN.match(value):
+        raise HTTPException(
+            status_code=400,
+            detail="Project id must be 1-64 characters using A-Z, a-z, 0-9, '_' or '-'.",
+        )
+    return value
+
+
+def _project_path(project_id: str) -> Path:
+    return _project_dir() / f"{project_id}.json"
+
+
+def _iter_projects() -> list:
+    directory = _project_dir()
+    if not directory.is_dir():
+        return []
+    result = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                data = json.load(stream)
+        except Exception:
+            logger.warning(f"Could not parse project file {path}", exc_info=True)
+            continue
+        if isinstance(data, dict) and data.get("id"):
+            result.append(data)
+    return result
+
+
+def _write_project(data: Dict[str, Any]) -> None:
+    directory = _project_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = _project_path(data["id"])
+    temporary = path.with_suffix(".json.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2)
+    temporary.replace(path)
+
+
+def _normalize_project(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate an incoming project payload and normalize its stored shape."""
+    workflow = payload.get("workflow")
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("nodes"), list):
+        raise HTTPException(
+            status_code=400,
+            detail="Project 'workflow' must be an object with a 'nodes' array.",
+        )
+    name = str(payload.get("name") or project_id).strip()[:80] or project_id
+    return {
+        "id": project_id,
+        "name": name,
+        "description": str(payload.get("description") or "").strip()[:512],
+        "workflow": workflow,
+        "created_at": payload.get("created_at") or time.time(),
+        "updated_at": time.time(),
+    }
+
+
+@app.get("/v1/workflow-projects")
+async def list_workflow_projects() -> Dict:
+    """List saved workflow projects as lightweight cards (workflow bodies omitted)."""
+    projects = []
+    for data in _iter_projects():
+        workflow = data.get("workflow") or {}
+        nodes = workflow.get("nodes") if isinstance(workflow, dict) else []
+        projects.append({
+            "id": data.get("id"),
+            "name": data.get("name") or data.get("id"),
+            "description": data.get("description") or "",
+            "node_count": len(nodes) if isinstance(nodes, list) else 0,
+            "created_at": data.get("created_at"),
+            "updated_at": data.get("updated_at"),
+        })
+    projects.sort(key=lambda item: item.get("updated_at") or 0, reverse=True)
+    return {"projects": projects, "directory": str(_project_dir())}
+
+
+@app.get("/v1/workflow-projects/{project_id}")
+async def get_workflow_project(project_id: str) -> Dict:
+    """Fetch a single workflow project including its full workflow document."""
+    project_id = _sanitize_project_id(project_id)
+    path = _project_path(project_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            return json.load(stream)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not read project: {error}"
+        ) from error
+
+
+@app.post("/v1/workflow-projects")
+async def create_workflow_project(
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: create a new workflow project."""
+    _require_admin(user)
+    _require_service()
+    raw_id = payload.get("id") or uuid.uuid4().hex[:12]
+    project_id = _sanitize_project_id(raw_id)
+    if _project_path(project_id).exists():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Project '{project_id}' already exists. Use PUT to update it.",
+        )
+    data = _normalize_project(project_id, payload)
+    try:
+        _write_project(data)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save project: {error}"
+        ) from error
+    return data
+
+
+@app.put("/v1/workflow-projects/{project_id}")
+async def update_workflow_project(
+    project_id: str,
+    payload: Dict[str, Any],
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: replace an existing workflow project (preserving its created_at)."""
+    _require_admin(user)
+    _require_service()
+    project_id = _sanitize_project_id(project_id)
+    path = _project_path(project_id)
+    created_at = None
+    if path.is_file():
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                created_at = (json.load(stream) or {}).get("created_at")
+        except Exception:
+            created_at = None
+    data = _normalize_project(project_id, payload)
+    if created_at:
+        data["created_at"] = created_at
+    try:
+        _write_project(data)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save project: {error}"
+        ) from error
+    return data
+
+
+@app.delete("/v1/workflow-projects/{project_id}")
+async def delete_workflow_project(
+    project_id: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: remove a workflow project."""
+    _require_admin(user)
+    _require_service()
+    project_id = _sanitize_project_id(project_id)
+    path = _project_path(project_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    try:
+        path.unlink()
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not delete project: {error}"
+        ) from error
+    return {"status": "deleted", "id": project_id}
+
+
+# ---------------------------------------------------------------------------
 # Websocket progress stream
 # ---------------------------------------------------------------------------
 
@@ -2344,6 +2828,21 @@ if static_dir.exists():
             try:
                 with open(filepath, "r", encoding="utf-8") as f:
                     content = f.read()
+                # Inject the shared theme engine into <head> so the palette is
+                # available before first paint (no theme flash).
+                if "themes.js" not in content and "<head>" in content:
+                    content = content.replace(
+                        "<head>",
+                        '<head>\n    <script src="/static/themes.js"></script>',
+                        1,
+                    )
+                # Inject the auth overlay into every UI page so the login /
+                # first-run setup gate appears without editing each HTML file.
+                if "auth.js" not in content and "</body>" in content:
+                    content = content.replace(
+                        "</body>",
+                        '<script src="/static/auth.js"></script>\n</body>',
+                    )
                 # Studio HTML is the entrypoint for every UI route; caching it
                 # silently serves stale JS/CSS wiring after a deploy. Force
                 # revalidation on every load so class names and script URLs

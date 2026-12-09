@@ -57,6 +57,26 @@
     return jsonFetch(endpoint, { method: 'POST', body: form });
   }
 
+  // Upload a Blob as a mask and return its ``mask_id``. Masks MUST be sent to
+  // the dedicated /upload_mask endpoint: the backend stores them as
+  // ``mask_<id>.png`` (greyscale) and inpainting resolves them by that path,
+  // unlike ordinary images uploaded through /upload.
+  async function uploadMask(blob, filename = 'mask.png') {
+    const fd = new FormData();
+    fd.append('file', blob, filename);
+    const headers = {};
+    try {
+      const k = localStorage.getItem('oig_api_key_v1');
+      if (k) headers['X-API-Key'] = k;
+    } catch {}
+    const res = await fetch(API + '/upload_mask', { method: 'POST', headers, body: fd });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Mask upload failed (${res.status}): ${text.slice(0, 300)}`);
+    }
+    return res.json();
+  }
+
   // ---- Sampler catalog (must match ImageGenerationRequest.sampler Literal) ----
   const SAMPLERS = [
     { value: 'dpmpp_2m_karras', label: 'DPM++ 2M Karras · balanced' },

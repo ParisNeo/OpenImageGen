@@ -23,9 +23,11 @@ num_inference_steps = 50
 num_images_per_prompt = 1
 
 [auth]
-enabled = false
+enabled = true
 allow_anonymous = true
 anonymous_is_admin = true
+session_ttl_days = 90
+registration_mode = "disabled"
 
 [execution]
 max_workers = 2
@@ -56,18 +58,6 @@ artifact_secret = "_r4XVJmanrTijM7085UkaXeJ6w9HWrHgasDshK-wdoYIGVVUDA0ZdTGHjHfzz
 name = "runwayml/stable-diffusion-v1-5"
 type = "stable_diffusion"
 
-[models.stable_diffusion_xl]
-name = "stabilityai/stable-diffusion-xl-base-1.0"
-type = "stable_diffusion_xl"
-
-[models.flux_schnell]
-name = "black-forest-labs/FLUX.1-schnell"
-type = "flux"
-
-[models.shuttle_3_diffusion]
-name = "shuttleai/shuttle-3-diffusion"
-type = "flux"
-
 [models.dreamshaper_8]
 name = "Lykon/dreamshaper-8"
 type = "stable_diffusion"
@@ -76,13 +66,57 @@ type = "stable_diffusion"
 name = "SG161222/Realistic_Vision_V6.0_B1_noVAE"
 type = "stable_diffusion"
 
-[models.sd_turbo]
-name = "stabilityai/sd-turbo"
-type = "stable_diffusion"
+[models.stable_diffusion_xl]
+name = "stabilityai/stable-diffusion-xl-base-1.0"
+type = "stable_diffusion_xl"
 
 [models.sdxl_turbo]
 name = "stabilityai/sdxl-turbo"
 type = "stable_diffusion_xl"
+
+[models.dreamshaper_xl]
+name = "Lykon/dreamshaper-xl-1-0"
+type = "stable_diffusion_xl"
+
+[models.stable_diffusion_3_medium]
+name = "stabilityai/stable-diffusion-3-medium-diffusers"
+type = "stable_diffusion_3"
+
+[models.flux_schnell]
+name = "black-forest-labs/FLUX.1-schnell"
+type = "flux"
+
+[models.flux_dev]
+name = "black-forest-labs/FLUX.1-dev"
+type = "flux"
+
+[models.shuttle_3_diffusion]
+name = "shuttleai/shuttle-3-diffusion"
+type = "flux"
+
+[models.pixart_sigma_1024]
+name = "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
+type = "pixart_sigma"
+
+[models.sana_600m_512]
+name = "Efficient-Large-Model/Sana_600M_512px_diffusers"
+type = "sana"
+
+[models.sana_1600m_1024]
+name = "Efficient-Large-Model/Sana_1600M_1024px_diffusers"
+type = "sana"
+
+[models.qwen_image]
+name = "Qwen/Qwen-Image"
+type = "qwen_image"
+
+[models.kandinsky_3]
+name = "kandinsky-community/kandinsky-3"
+type = "kandinsky"
+
+[models.sd_turbo]
+name = "stabilityai/sd-turbo"
+type = "stable_diffusion"
 
 [models.tiny_sd]
 name = "segmind/tiny-sd"
@@ -107,17 +141,25 @@ label = "Segmind Vega (small SDXL)"
 name = "segmind/SSD-1B"
 type = "stable_diffusion_xl"
 
-[models.sana_600m_512]
-name = "Efficient-Large-Model/Sana_600M_512px_diffusers"
-type = "sana"
-
 [models.stable_diffusion_3_5_medium]
 name = "stabilityai/stable-diffusion-3.5-medium"
 type = "stable_diffusion_3"
 
-[models.pixart_sigma_1024]
-name = "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
-type = "pixart_sigma"
+# --- Text & infographic specialists -------------------------------------
+# SD 3.5 Large renders legible multi-word text, labels and diagram captions
+# far more reliably than SD1.5/SDXL. Pair with the "Typography poster" or
+# "Infographic" prompt templates in the Studio.
+[models.sd_3_5_large]
+name = "stabilityai/stable-diffusion-3.5-large"
+type = "stable_diffusion_3"
+label = "SD 3.5 Large (strong text)"
+
+# Distilled variant: ~4-step generation, same text fidelity, much faster.
+# Great for iterating on infographic layouts and poster wordings.
+[models.sd_3_5_large_turbo]
+name = "stabilityai/stable-diffusion-3.5-large-turbo"
+type = "stable_diffusion_3"
+label = "SD 3.5 Large Turbo (fast text)"
 
 [models.sana_1_6b_1024]
 name = "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers"
@@ -152,10 +194,6 @@ remote_model = "dall-e-3"
 api_key_env = "OPENAI_API_KEY"
 quality = "hd"
 
-[models.qwen_image]
-name = "Qwen/Qwen-Image"
-type = "qwen_image"
-
 [models.flux_schnell_gguf_q2_k]
 name = "Comfy-Org/FLUX.1-schnell"
 type = "flux_gguf"
@@ -176,6 +214,8 @@ label = "FLUX.1-schnell · Q4_K_S"
 quantization = "Q4_K_S"
 catalog_preset = "flux-schnell-q4-k-s"
 
+[auth.pending_registrations]
+
 [auth.sso]
 enabled = false
 provider = ""
@@ -185,4 +225,13 @@ client_secret_env = ""
 scopes = [ "openid", "email", "profile",]
 admin_group = ""
 
-[auth.users]
+[auth.sessions.b4c1efd4ac295edf3cff8bce11b1df9bd5ce8dca2938830a7b97e8348fc27ecf]
+user_id = "admin"
+expires_at = 1804503831.0587423
+
+[auth.users.admin]
+is_admin = true
+max_concurrent_jobs = 4
+quota_per_hour = 1000
+password_salt = "7378253e4cdd6dcbca077599299cb187"
+password_hash = "bd2cfb3970995b8b3bc056f36e162c55b3ba38331b98c922a0fb63e2db765555"

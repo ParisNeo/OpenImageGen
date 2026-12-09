@@ -20,6 +20,9 @@ _ALLOWED_PARAM_KEYS = {
     "prompt", "negative_prompt", "model_name", "width", "height",
     "num_inference_steps", "guidance_scale", "sampler", "seed", "num_images_per_prompt",
     "init_image_id", "strength", "loras",
+    # ControlNet conditioning compiled by the ControlNet node.
+    "controlnet_image_id", "controlnet_model", "controlnet_conditioning_scale",
+    "controlnet_guidance_start", "controlnet_guidance_end",
 }
 
 class WorkflowValidationError(ValueError):
@@ -205,7 +208,12 @@ def execute_workflow(
         source_reference = terminal.inputs["image"]
         source_node = index[source_reference.split(".", 1)[0]]
         while source_node.type not in {"sampler", "img2img"}:
-            if source_node.type == "output":
+            # Augmentation nodes (Output, LoRA, ControlNet, ParamsOverride)
+            # carry the generation chain on their ``params`` port; image
+            # transforms carry it on ``image``. Prefer ``params`` so a
+            # ControlNet node is traversed via its generation input rather
+            # than its control-image side input.
+            if "params" in source_node.inputs:
                 source_reference = source_node.inputs["params"]
             elif "image" in source_node.inputs:
                 source_reference = source_node.inputs["image"]

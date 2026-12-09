@@ -130,6 +130,17 @@
   .empty { text-align: center; color: var(--text-tertiary); font-size: 12px; padding: 10px; }
 
   .row-list { display: flex; flex-direction: column; gap: 6px; }
+  /* Models list is grouped by size & power. Each group has a small heading so
+     users can instantly see which checkpoints fit their VRAM budget. */
+  .model-group { display: flex; flex-direction: column; gap: 6px; margin-top: 16px; }
+  .model-group:first-child { margin-top: 0; }
+  .model-group-head { display: flex; align-items: baseline; gap: 8px; margin: 0 2px 2px; }
+  .model-group-head .tier-label {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .5px; font-weight: 600;
+    color: var(--text);
+  }
+  .model-group-head .tier-note { font-size: 11px; color: var(--text-tertiary); }
+  .model-group-head .tier-count { margin-left: auto; font-size: 10.5px; color: var(--text-tertiary); }
   .entity-row {
     display: flex; gap: 12px; align-items: center; padding: 10px 12px;
     background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
@@ -367,6 +378,21 @@
           <label class="switch full"><input type="checkbox" name="auth.enabled" id="authEnabled"> Require API keys (multi-user)</label>
           <label class="switch full"><input type="checkbox" name="auth.allow_anonymous"> Allow anonymous when auth is enabled</label>
           <label class="switch full"><input type="checkbox" name="auth.anonymous_is_admin"> Single-user: grant the local caller admin when auth is disabled</label>
+          <label>Self-service registration
+            <select name="auth.registration_mode" id="authRegistrationMode">
+              <option value="disabled">Disabled — admins create all accounts</option>
+              <option value="approval">Approval — users request, admin approves</option>
+              <option value="open">Open — instant signup (rate-limited)</option>
+            </select>
+          </label>
+          <label>Session lifetime (days)
+            <input type="number" name="auth.session_ttl_days" id="authSessionTtl" min="1" max="3650" value="90">
+          </label>
+        </div>
+
+        <div id="pendingRegBox" style="display:none">
+          <h3 class="subhead">Pending registration requests</h3>
+          <div class="users-list" id="pendingRegistrations"></div>
         </div>
 
         <h3 class="subhead">API users (multi-user mode)</h3>
@@ -384,6 +410,9 @@
             </label>
             <label>Max concurrent jobs
               <input id="newUserConcurrency" type="number" min="1" value="2">
+            </label>
+            <label>Login password <span class="hint">(optional — enables Studio login)</span>
+              <input id="newUserPassword" type="password" minlength="8" autocomplete="new-password" placeholder="min 8 characters">
             </label>
           </div>
           <div class="actions" style="justify-content:flex-start;margin-top:12px">
@@ -550,6 +579,9 @@
     input('auth.enabled').checked = !!auth.enabled;
     input('auth.allow_anonymous').checked = auth.allow_anonymous !== false;
     input('auth.anonymous_is_admin').checked = auth.anonymous_is_admin !== false;
+    input('auth.registration_mode').value = auth.registration_mode || 'disabled';
+    input('auth.session_ttl_days').value = auth.session_ttl_days ?? 90;
+    renderPendingRegistrations(auth.pending_registrations || []);
     input('auth.sso.enabled').checked = !!sso.enabled;
     input('auth.sso.provider').value = sso.provider ?? '';
     input('auth.sso.issuer').value = sso.issuer ?? '';
@@ -637,6 +669,8 @@
         enabled: input('auth.enabled').checked,
         allow_anonymous: input('auth.allow_anonymous').checked,
         anonymous_is_admin: input('auth.anonymous_is_admin').checked,
+        registration_mode: input('auth.registration_mode').value,
+        session_ttl_days: parseFloat(input('auth.session_ttl_days').value) || 90,
         sso: {
           enabled: input('auth.sso.enabled').checked,
           provider: input('auth.sso.provider').value.trim(),
@@ -758,6 +792,55 @@
     }
   }
 
+  // Size & power tiers, ordered light -> heavy. A model is bucketed by an
+  // explicit `tier` override in its config when present, otherwise inferred
+  // from its adapter type plus a few name/size hints (see inferModelTier).
+  const MODEL_TIERS = [
+    { id: 'small',  order: 1, label: 'Small & fast',     note: '≈0.5–1B · 512px · 4–6 GB VRAM' },
+    { id: 'medium', order: 2, label: 'Medium',           note: '≈0.6–4B · 1024px · 8–12 GB VRAM' },
+    { id: 'large',  order: 3, label: 'Large & powerful', note: '≈3–12B · 1024px · 16 GB+ or offload' },
+    { id: 'heavy',  order: 4, label: 'Heavyweight',      note: '≥20B · offload / GGUF recommended' },
+    { id: 'cloud',  order: 5, label: 'Hosted / cloud',   note: 'runs remotely — no local VRAM' },
+    { id: 'other',  order: 6, label: 'Other',            note: 'unclassified' },
+  ];
+  const TIER_BY_ID = Object.fromEntries(MODEL_TIERS.map(t => [t.id, t]));
+
+  function inferModelTier(key, cfg) {
+    const type = String(cfg.type || '').toLowerCase();
+    const text = `${key} ${cfg.name || ''} ${cfg.quantization || ''}`.toLowerCase();
+
+    // Explicit per-model override in config.toml wins.
+    const override = String(cfg.tier || '').toLowerCase();
+    if (TIER_BY_ID[override]) return override;
+
+    if (type === 'openai_image') return 'cloud';
+    if (type === 'qwen_image' || text.includes('qwen')) return 'heavy';
+    if (type === 'flux' || text.includes('flux') || text.includes('shuttle')) return 'large';
+    if (type === 'stable_diffusion_xl' || text.includes('sdxl') || text.includes(' xl')) return 'large';
+    if (type === 'stable_diffusion_3') return 'medium';
+    if (type === 'kandinsky') return 'medium';
+    if (type === 'pixart_sigma') return 'medium';
+    if (type === 'sana') return /1600|1024m/.test(text) ? 'medium' : 'small';
+    if (type === 'stable_diffusion') return 'small';
+    return 'other';
+  }
+
+  function buildModelGroupHeading(tier, count) {
+    const head = document.createElement('div');
+    head.className = 'model-group-head';
+    const label = document.createElement('span');
+    label.className = 'tier-label';
+    label.textContent = tier.label;
+    const note = document.createElement('span');
+    note.className = 'tier-note';
+    note.textContent = tier.note;
+    const tally = document.createElement('span');
+    tally.className = 'tier-count';
+    tally.textContent = `${count} model${count === 1 ? '' : 's'}`;
+    head.append(label, note, tally);
+    return head;
+  }
+
   function renderModels(configs, liveByKey) {
     modelsList.replaceChildren();
     const entries = Object.entries(configs);
@@ -768,10 +851,27 @@
       modelsList.appendChild(empty);
       return;
     }
+
+    const buckets = new Map();
     entries.forEach(([key, cfg]) => {
-      const live = liveByKey[key] || {};
-      modelsList.appendChild(buildModelRow(key, cfg, live));
+      const tierId = inferModelTier(key, cfg);
+      if (!buckets.has(tierId)) buckets.set(tierId, []);
+      buckets.get(tierId).push([key, cfg]);
     });
+
+    [...buckets.keys()]
+      .map(tierId => [TIER_BY_ID[tierId] || TIER_BY_ID.other, tierId])
+      .sort((a, b) => a[0].order - b[0].order)
+      .forEach(([tier, tierId]) => {
+        const members = buckets.get(tierId);
+        const group = document.createElement('div');
+        group.className = 'model-group';
+        group.appendChild(buildModelGroupHeading(tier, members.length));
+        members.forEach(([key, cfg]) => {
+          group.appendChild(buildModelRow(key, cfg, liveByKey[key] || {}));
+        });
+        modelsList.appendChild(group);
+      });
   }
 
   function buildModelRow(key, cfg, live) {
@@ -951,14 +1051,17 @@
     btn.disabled = true;
     btn.textContent = 'Creating…';
     try {
+      const userPayload = {
+        user_id: userId,
+        is_admin: document.getElementById('newUserAdmin').checked,
+        quota_per_hour: parseInt(document.getElementById('newUserQuota').value, 10) || 200,
+        max_concurrent_jobs: parseInt(document.getElementById('newUserConcurrency').value, 10) || 2,
+      };
+      const newPassword = document.getElementById('newUserPassword').value;
+      if (newPassword) userPayload.password = newPassword;
       const resp = await fetch('/v1/users', {
         method: 'POST', headers: authHeaders(),
-        body: JSON.stringify({
-          user_id: userId,
-          is_admin: document.getElementById('newUserAdmin').checked,
-          quota_per_hour: parseInt(document.getElementById('newUserQuota').value, 10) || 200,
-          max_concurrent_jobs: parseInt(document.getElementById('newUserConcurrency').value, 10) || 2,
-        }),
+        body: JSON.stringify(userPayload),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
@@ -971,6 +1074,59 @@
     } finally {
       btn.disabled = false;
       btn.textContent = 'Create user & key';
+    }
+  }
+
+  // ---------- Pending registration approvals ----------
+  function renderPendingRegistrations(list) {
+    const host = document.getElementById('pendingRegistrations');
+    const box = document.getElementById('pendingRegBox');
+    if (!host || !box) return;
+    host.replaceChildren();
+    if (!list.length) {
+      box.style.display = 'none';
+      return;
+    }
+    box.style.display = '';
+    list.forEach(req => {
+      const row = document.createElement('div');
+      row.className = 'user-row';
+      const who = document.createElement('span');
+      who.className = 'who';
+      who.textContent = req.user_id + '  (' + (req.request_ip || 'unknown') + ')';
+      const actions = document.createElement('span');
+      actions.style.display = 'flex';
+      actions.style.gap = '4px';
+      const approve = document.createElement('button');
+      approve.type = 'button';
+      approve.className = 'ghost sm';
+      approve.textContent = 'Approve';
+      approve.addEventListener('click', () => resolveRegistration(req.request_id, 'approve', approve));
+      const reject = document.createElement('button');
+      reject.type = 'button';
+      reject.className = 'ghost sm danger';
+      reject.textContent = 'Reject';
+      reject.addEventListener('click', () => resolveRegistration(req.request_id, 'reject', reject));
+      actions.append(approve, reject);
+      row.append(who, actions);
+      host.appendChild(row);
+    });
+  }
+
+  async function resolveRegistration(requestId, action, btn) {
+    btn.disabled = true;
+    try {
+      const resp = await fetch(`/v1/auth/${action}`, {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify({ request_id: requestId }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      toast(action === 'approve' ? 'Registration approved.' : 'Registration rejected.', 'success');
+      await loadSettings();
+    } catch (error) {
+      btn.disabled = false;
+      toast(`${action} failed: ${error.message}`, 'error', 5000);
     }
   }
 

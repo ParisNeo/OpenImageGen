@@ -13,6 +13,16 @@ stable_diffusion_xl = {name = "stabilityai/stable-diffusion-xl-base-1.0", type =
 # ssd_1b    = {name = "segmind/SSD-1B", type = "stable_diffusion_xl"}      # ~1.3B SDXL, 1024px
 # sana_600m = {name = "Efficient-Large-Model/Sana_600M_512px_diffusers", type = "sana"} # 512px
 
+# --- Text & infographic specialists ---
+# These checkpoints render legible words, labels and diagram captions far more
+# reliably than SD1.5/SDXL. Pair them with the "Typography poster" and
+# "Infographic / diagram" templates in the Studio prompt library.
+#   SD 3.5 Large       -> strong multi-word text, best for posters/infographics
+#   SD 3.5 Large Turbo -> ~4-step distilled, same fidelity, much faster
+#   FLUX.1-dev / Qwen-Image (in the full config) are also top text renderers.
+# sd_3_5_large = {name = "stabilityai/stable-diffusion-3.5-large", type = "stable_diffusion_3"}
+# sd_3_5_large_turbo = {name = "stabilityai/stable-diffusion-3.5-large-turbo", type = "stable_diffusion_3"}
+
 [settings]
 default_model = "stable_diffusion_1_5" # Model to use if none specified in request
 force_gpu = false              # If true, requires a GPU and raises error if none found

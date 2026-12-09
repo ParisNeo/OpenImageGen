@@ -77,6 +77,41 @@ The built-in Upscale node uses deterministic resampling, not an AI detail
 synthesis model. Processing is constrained by output-dimension and pixel-count
 limits.
 
+ControlNet
+----------
+
+The **ControlNet** node conditions an SDXL generation on a control image
+(edges, depth, pose, …). It augments the generation ``params`` produced by a
+Sampler instead of rendering an image itself, so wire it **after** the Sampler
+and before Output::
+
+    Prompt ─┐
+            ├─► Sampler ─► ControlNet ─► Output ─► Preview Image
+    Load Image ─┘   (control image)
+
+Connect the Sampler's ``params`` to ControlNet's ``params`` port, and a
+**Load Image** (or direct upload) to its ``image`` port.
+
+Fields:
+
+``control_type``
+   Preset that selects the matching ``xinsir/*`` SDXL checkpoint
+   automatically: ``canny``, ``depth``, ``pose``, ``scribble``, ``tile``,
+   ``union``.
+
+``controlnet_model``
+   Optional Hugging Face repo that overrides the preset checkpoint.
+
+``conditioning_scale`` (0–2), ``guidance_start`` / ``guidance_end`` (0–1)
+   Control strength and the step window during which conditioning applies.
+   ``guidance_start`` must be strictly less than ``guidance_end``.
+
+.. note::
+   ControlNet is implemented by the ``stable_diffusion_xl`` adapter only.
+   Requests routed to another adapter fail with a descriptive error telling
+   you to pick an SDXL model. The control image must be a direct upload — image
+   transforms cannot yet feed a control image.
+
 Results and progress
 --------------------
 

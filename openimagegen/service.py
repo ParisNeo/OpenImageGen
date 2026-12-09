@@ -924,12 +924,16 @@ class ImageGenService:
             return None
         if not adapter.supports_controlnet():
             raise ValueError(
-                f"Model '{model_key}' ({adapter.type_name}) does not support ControlNet."
+                f"Model '{model_key}' ({adapter.type_name}) does not support ControlNet. "
+                "Choose an SDXL model (controlnet is implemented for the stable_diffusion_xl "
+                "adapter)."
             )
         model = getattr(request, "controlnet_model", None)
         if not model:
             raise ValueError(
-                "controlnet_model is required when controlnet_image_id is provided."
+                "controlnet_model is required when controlnet_image_id is provided. "
+                "Set a custom ControlNet repo or pick a control type preset in the "
+                "ControlNet node."
             )
         path = self.get_upload_path(image_id)
         if path is None:

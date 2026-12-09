@@ -42,6 +42,7 @@ Documentation
 
    api
    plugins
+   coding
    development
 
 Indices

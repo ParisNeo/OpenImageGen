@@ -20,18 +20,80 @@ import toml
 logger = logging.getLogger("OpenImageGen.config")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    # The "zoo": a curated set of well-known Hugging Face checkpoints spanning
+    # every registered adapter type. Each entry maps a stable short key to a
+    # ``name`` (HF repo id) and a ``type`` (adapter type_name). Override or add
+    # entries in your own config.toml; anything here can be swapped or removed.
     "models": {
+        # --- Stable Diffusion 1.5 family (512px, ~0.5-1B, runs on 4 GB+ GPUs) ---
         "stable_diffusion_1_5": {
             "name": "runwayml/stable-diffusion-v1-5",
             "type": "stable_diffusion",
         },
+        "dreamshaper_8": {
+            "name": "Lykon/dreamshaper-8",
+            "type": "stable_diffusion",
+        },
+        "realistic_vision_v6": {
+            "name": "SG161222/Realistic_Vision_V6.0_B1_noVAE",
+            "type": "stable_diffusion",
+        },
+        # --- Stable Diffusion XL family (1024px, ~2.6B-3.5B, runs on 8 GB+) ---
         "stable_diffusion_xl": {
             "name": "stabilityai/stable-diffusion-xl-base-1.0",
             "type": "stable_diffusion_xl",
         },
+        "sdxl_turbo": {
+            "name": "stabilityai/sdxl-turbo",
+            "type": "stable_diffusion_xl",
+        },
+        "dreamshaper_xl": {
+            "name": "Lykon/dreamshaper-xl-1-0",
+            "type": "stable_diffusion_xl",
+        },
+        # --- Stable Diffusion 3 (1024px, ~2B, runs on 12 GB+ GPUs) ---
+        "stable_diffusion_3_medium": {
+            "name": "stabilityai/stable-diffusion-3-medium-diffusers",
+            "type": "stable_diffusion_3",
+        },
+        # --- FLUX (1024px, ~12B, needs 16 GB+ or offload / GGUF) ---
         "flux_schnell": {
             "name": "black-forest-labs/FLUX.1-schnell",
             "type": "flux",
+        },
+        "flux_dev": {
+            "name": "black-forest-labs/FLUX.1-dev",
+            "type": "flux",
+        },
+        # Ungated FLUX-Schnell distilled drop-in (Apache-2.0) for users who
+        # cannot authenticate to the gated black-forest-labs repos.
+        "shuttle_3_diffusion": {
+            "name": "shuttleai/shuttle-3-diffusion",
+            "type": "flux",
+        },
+        # --- PixArt-Sigma (1024px, ~0.6B, lightweight, transformer-based) ---
+        "pixart_sigma_1024": {
+            "name": "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS",
+            "type": "pixart_sigma",
+        },
+        # --- Sana (efficient 0.6B @ 512px and 1.6B @ 1024px) ---
+        "sana_600m_512": {
+            "name": "Efficient-Large-Model/Sana_600M_512px_diffusers",
+            "type": "sana",
+        },
+        "sana_1600m_1024": {
+            "name": "Efficient-Large-Model/Sana_1600M_1024px_diffusers",
+            "type": "sana",
+        },
+        # --- Qwen-Image (text rendering, ~20B, heavy; offload recommended) ---
+        "qwen_image": {
+            "name": "Qwen/Qwen-Image",
+            "type": "qwen_image",
+        },
+        # --- Kandinsky 3 (1024px, ~4B) ---
+        "kandinsky_3": {
+            "name": "kandinsky-community/kandinsky-3",
+            "type": "kandinsky",
         },
     },
     "settings": {
@@ -67,6 +129,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # install "just works" with no setup. Set to false to make a disabled-auth
         # server anonymous-but-unprivileged (e.g. exposed without a token).
         "anonymous_is_admin": True,
+        # How long human login sessions (Studio cookies) stay valid. Sessions
+        # persist to config and survive restarts, so pick a "very long" TTL for
+        # day-to-day comfort (default: 90 days).
+        "session_ttl_days": 90,
+        # Opaque, hashed session tokens -> {user_id, expires_at}. Managed by the
+        # AuthManager; do not edit by hand. Persisted so browsers stay signed in.
+        "sessions": {},
+        # Self-service registration policy chosen by the admin:
+        #   "disabled"  - admins create all accounts (invite only)
+        #   "approval"  - users may request an account; admin approves each one
+        #   "open"      - instant self-service signup (rate-limited per IP)
+        "registration_mode": "disabled",
+        # Queued (approval-mode) registrations awaiting admin action. Managed by
+        # the AuthManager; do not edit by hand.
+        "pending_registrations": {},
         # Optional single sign-on. Only meaningful when enabled = true.
         # Example provider block (OAuth2/OIDC): fill in to activate.
         "sso": {
