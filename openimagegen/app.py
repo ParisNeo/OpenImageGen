@@ -47,6 +47,7 @@ from .artifact_signing import ensure_secret, sign_url, verify_signed_url
 from .auth import AuthManager, UserContext
 from .config import migrate_model_cache, resolve_config_path, save_config
 from .gguf_catalog import GGUF_PRESETS, build_gguf_model_config
+from .controlnet_catalog import CONTROLNET_PRESETS
 from .schemas import (
     ImageGenerationRequest,
     ImageToImageRequest,
@@ -78,6 +79,31 @@ service: Optional[ImageGenService] = None
 auth_manager: Optional[AuthManager] = None
 
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024
+# Cap decoded dimensions so a small, highly-compressed PNG cannot force a huge
+# in-memory decode (decompression-bomb DoS). 4096x4096 = 16M px ~= 48 MB RGB,
+# comfortably above real photo sizes while bounding worst-case memory.
+MAX_UPLOAD_PIXELS = 4096 * 4096
+
+
+def _safe_open_image(contents: bytes) -> "PILImage.Image":
+    """Open an uploaded image, rejecting decompression bombs before decode.
+
+    ``PILImage.open`` only reads the header, so ``.size`` is known without a
+    full decode. We reject oversized dimensions BEFORE ``.load()``/``convert``,
+    which is what actually allocates the pixel buffer.
+    """
+    image = PILImage.open(io.BytesIO(contents))
+    width, height = image.size
+    if width <= 0 or height <= 0 or width * height > MAX_UPLOAD_PIXELS:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Image dimensions {width}x{height} exceed the {MAX_UPLOAD_PIXELS} "
+                "pixel limit."
+            ),
+        )
+    image.load()
+    return image
 
 _PROMPT_ENHANCE_SYSTEM = (
     "You are an expert prompt engineer for image-generation diffusion models "
@@ -793,6 +819,50 @@ async def install_gguf_preset(
     }
 
 
+@app.get("/controlnet/presets")
+async def list_controlnet_presets() -> Dict:
+    """Return curated ControlNet presets and their installation state."""
+    svc = _require_service()
+    presets = []
+    for preset in CONTROLNET_PRESETS.values():
+        key = preset["key"]
+        installed_entry = svc.controlnets_config.get(key)
+        repo = (installed_entry or {}).get("name") or preset["repository"]
+        presets.append({
+            **preset,
+            "installed": installed_entry is not None,
+            "downloaded": svc._is_controlnet_downloaded(repo),
+        })
+    return {"presets": presets}
+
+
+@app.get("/controlnet/installed")
+async def list_installed_controlnets() -> Dict:
+    """Return only the ControlNets the user has installed."""
+    svc = _require_service()
+    return {"controlnets": svc.list_controlnets()}
+
+
+@app.post("/controlnet/presets/{preset_id}/install")
+async def install_controlnet_preset(
+    preset_id: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Persist a ControlNet preset and start downloading its weights."""
+    _require_admin(user)
+    svc = _require_service()
+    if preset_id not in CONTROLNET_PRESETS:
+        raise HTTPException(status_code=404, detail="Unknown ControlNet preset.")
+    try:
+        return svc.install_controlnet(preset_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=500, detail=f"Could not install ControlNet: {error}"
+        ) from error
+
+
 @app.post("/v1/runtime/migrate-models")
 async def migrate_models(
     payload: Dict[str, Any],
@@ -957,20 +1027,44 @@ def _validate_plugin_paths(raw_paths: list) -> list:
 # Authentication: first-run bootstrap, password login, long-lived sessions
 # ---------------------------------------------------------------------------
 
-def _set_session_cookie(response: Response, token: str, max_age: int) -> None:
+def _cookie_secure() -> bool:
+    """Whether the session cookie should carry the ``Secure`` attribute.
+
+    Defaults to the operator's ``[server].enable_https`` flag so a TLS deployment
+    never ships the long-lived session over plain HTTP; the ``secure`` parameter
+    on :func:`_set_session_cookie` lets callers/tests override the decision.
+    """
+    svc = service
+    if svc is None:
+        return False
+    try:
+        return bool((svc.config.get("server") or {}).get("enable_https", False))
+    except Exception:
+        return False
+
+
+def _set_session_cookie(
+    response: Response,
+    token: str,
+    max_age: int,
+    secure: Optional[bool] = None,
+) -> None:
     """Attach the long-lived session cookie with safe defaults.
 
     ``httponly`` keeps the token away from JavaScript (XSS hardening);
     ``samesite=lax`` blocks cross-site POSTs while still allowing normal
-    navigation; ``secure`` is left false so a plain-HTTP localhost dev server
-    works, but browsers only honor it over HTTPS anyway once set behind a proxy.
+    navigation; ``secure`` is added automatically on an HTTPS deployment so the
+    token is never sent over cleartext (overridable for tests).
     """
+    if secure is None:
+        secure = _cookie_secure()
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         max_age=max_age,
         httponly=True,
         samesite="lax",
+        secure=secure,
         path="/",
     )
 
@@ -1581,8 +1675,10 @@ async def upload_mask(
         raise HTTPException(status_code=413, detail="File too large. Maximum 10 MB.")
 
     try:
-        img = PILImage.open(io.BytesIO(contents))
+        img = _safe_open_image(contents)
         mask = img.convert("L")
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid mask image.")
 
@@ -1803,10 +1899,19 @@ def _allowed_git_hosts(svc: ImageGenService) -> tuple[str, ...]:
     return _DEFAULT_GIT_HOSTS
 
 def _validate_pack_name(name: str) -> str:
-    if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", name):
+    # Reject any name that could resolve outside the install directory: the
+    # regex alone would accept "." and "..", and ``install_dir / ".."`` resolves
+    # to the parent. Uninstall then calls ``shutil.rmtree`` on that path, so a
+    # ".." name would delete the directory ABOVE the install dir (CWE-22).
+    if (
+        not re.match(r"^[A-Za-z0-9_.-]{1,64}$", name)
+        or name in {".", ".."}
+        or name.strip(".") == ""
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Pack name must be 1-64 letters, digits, underscores, dots, or hyphens.",
+            detail="Pack name must be 1-64 letters, digits, underscores, dots, or hyphens "
+            "and cannot be '.' or '..'.",
         )
     return name
 
@@ -1932,7 +2037,11 @@ async def uninstall_node_pack(
     _validate_pack_name(name)
 
     install_dir = _resolve_install_dir(svc)
-    target = install_dir / name
+    target = (install_dir / name).resolve()
+    # Belt-and-suspenders: even with the name validated above, never rmtree a
+    # path that is not a direct child of the install dir.
+    if target.parent != install_dir.resolve():
+        raise HTTPException(status_code=400, detail="Refusing to remove a pack outside the install directory.")
     if not target.is_dir():
         raise HTTPException(status_code=404, detail=f"No installed pack named '{name}'.")
 
@@ -2577,8 +2686,19 @@ async def list_workflow_projects() -> Dict:
 
 
 @app.get("/v1/workflow-projects/{project_id}")
-async def get_workflow_project(project_id: str) -> Dict:
-    """Fetch a single workflow project including its full workflow document."""
+async def get_workflow_project(
+    project_id: str,
+    user: UserContext = Depends(get_current_user),
+) -> Dict:
+    """Admin: fetch a single workflow project including its full workflow document.
+
+    A project stores the complete workflow body, which can embed per-node
+    secrets (for example an OpenAI-compatible node's ``api_key`` field). Raw
+    project JSON is therefore restricted to administrators, matching
+    ``GET /v1/subworkflows/{id}``. The editor's card grid only needs the
+    ``/v1/workflow-projects`` list endpoint, which omits the workflow body.
+    """
+    _require_admin(user)
     project_id = _sanitize_project_id(project_id)
     path = _project_path(project_id)
     if not path.is_file():
@@ -2696,12 +2816,18 @@ async def websocket_endpoint(
         return
 
     if auth_manager is not None:
-        token = _extract_api_token(api_key, websocket.headers.get("authorization"))
-        try:
-            user = auth_manager.resolve(token)
-        except Exception:
-            await websocket.close(code=1008, reason="Unauthorized")
-            return
+        # Prefer the HttpOnly session cookie (password-authenticated browsers),
+        # then fall back to the api_key query param / Bearer header for headless
+        # clients. Accepting the cookie keeps the long-lived token out of the URL
+        # (and therefore out of access logs, proxies, and browser history).
+        user = auth_manager.resolve_session(websocket.cookies.get(SESSION_COOKIE_NAME))
+        if user is None:
+            token = _extract_api_token(api_key, websocket.headers.get("authorization"))
+            try:
+                user = auth_manager.resolve(token)
+            except Exception:
+                await websocket.close(code=1008, reason="Unauthorized")
+                return
         if not auth_manager.can_access(user, job.owner):
             await websocket.close(code=1008, reason="Forbidden")
             return
@@ -2737,7 +2863,9 @@ async def upload_image(
         raise HTTPException(status_code=413, detail="File too large. Maximum 10 MB.")
 
     try:
-        img = PILImage.open(io.BytesIO(contents)).convert("RGB")
+        img = _safe_open_image(contents).convert("RGB")
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid image file.")
 

@@ -39,6 +39,33 @@ class _NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+# Environment variables the node may read for server-side credentials.
+#
+# Any authenticated (non-admin) user can submit a workflow that references this
+# node with a user-controlled ``base_url``. If ``env_var`` were unrestricted,
+# they could point it at ``AWS_SECRET_ACCESS_KEY`` (or any process secret) and
+# have the server attach it as ``Authorization: Bearer <secret>`` to a request
+# sent to the attacker's host — a credential-exfiltration primitive (CWE-200 /
+# CWE-522). Reads are therefore restricted to an explicit allowlist of
+# LLM-endpoint API keys. Operators extend it with a comma-separated
+# ``OPENIMAGE_ALLOWED_LLM_ENV_VARS`` environment variable.
+_DEFAULT_ALLOWED_ENV_VARS = frozenset({
+    "OPENAI_API_KEY",
+    "OPENIMAGE_API_KEY",
+    "OPENIMAGEGEN_API_KEY",
+    "LLM_API_KEY",
+})
+
+
+def _allowed_env_vars() -> frozenset[str]:
+    """Return the env-var allowlist, extended by operator configuration."""
+    raw = os.getenv("OPENIMAGE_ALLOWED_LLM_ENV_VARS", "").strip()
+    if raw:
+        extra = {name.strip() for name in raw.split(",") if name.strip()}
+        return frozenset(_DEFAULT_ALLOWED_ENV_VARS | extra)
+    return _DEFAULT_ALLOWED_ENV_VARS
+
+
 def _resolve_api_key(params: Dict[str, Any]) -> str | None:
     mode = params.get("auth_mode", "environment")
     if mode == "none":
@@ -51,12 +78,63 @@ def _resolve_api_key(params: Dict[str, Any]) -> str | None:
     variable = str(params.get("env_var", "OPENAI_API_KEY")).strip()
     if not variable or not variable.replace("_", "").isalnum():
         raise ValueError("env_var must be a valid environment variable name.")
+    if variable not in _allowed_env_vars():
+        raise ValueError(
+            f"Environment variable '{variable}' is not on the server's LLM "
+            "credential allowlist. Ask the administrator to add it to the "
+            "OPENIMAGE_ALLOWED_LLM_ENV_VARS environment variable."
+        )
     key = os.getenv(variable)
     if not key:
         raise ValueError(
             f"Environment variable '{variable}' is not set on the OpenImageGen server."
         )
     return key
+
+# Only the cloud metadata / link-local surface is blocked. Loopback and RFC1918
+# targets stay reachable on purpose: the whole feature exists to talk to a
+# local vLLM / LM Studio / llama.cpp server, and blocking private ranges would
+# break it. The literal host check that used to live here was trivially
+# bypassed with a DNS alias or an IPv6/encoded form (CWE-918), so validation now
+# inspects the actual address.
+_METADATA_HOSTNAMES = frozenset({"metadata.google.internal", "metadata.goog", "metadata"})
+_BLOCKED_NETWORKS = (ipaddress.ip_network("169.254.0.0/16"),)
+
+
+def _is_blocked_address(host: str) -> bool:
+    """Return True for cloud-metadata / IPv6 link-local addresses."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        elif address.is_link_local or str(address) == "fd00:ec2::254":
+            return True
+    return any(address in network for network in _BLOCKED_NETWORKS)
+
+
+def _hostname_is_blocked(hostname: str) -> bool:
+    """Block cloud-metadata hosts, including DNS-alias and encoded forms."""
+    host = (hostname or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        return True
+    if host in _METADATA_HOSTNAMES:
+        return True
+    if _is_blocked_address(host):
+        return True
+    # Wildcard DNS services (nip.io / sslip.io) embed an IPv4 across labels.
+    labels = host.split(".")
+    for start in range(len(labels) - 3):
+        if _is_blocked_address(".".join(labels[start:start + 4])):
+            return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError):
+        return False
+    return any(_is_blocked_address(info[4][0]) for info in infos)
+
 
 def _validated_base_url(base_url: str) -> tuple[str, Any]:
     value = base_url.strip().rstrip("/")
@@ -65,7 +143,7 @@ def _validated_base_url(base_url: str) -> tuple[str, Any]:
         raise ValueError("Server URL must be an absolute http:// or https:// URL.")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("Credentials, query strings, and fragments are not allowed in the URL.")
-    if parsed.hostname in {"169.254.169.254", "metadata.google.internal"}:
+    if _hostname_is_blocked(parsed.hostname):
         raise ValueError("Cloud metadata endpoints are blocked.")
     return value, parsed
 

@@ -45,7 +45,12 @@ class ImageGenerationRequest(BaseModel):
     )
     controlnet_model: Optional[str] = Field(
         None, max_length=512,
-        description="Hugging Face repository id of an SDXL-compatible ControlNet model.",
+        description=(
+            "ControlNet model reference: a Hugging Face repository id "
+            "(e.g. 'lllyasviel/control_v11p_sd15_canny' or "
+            "'xinsir/controlnet-canny-sdxl-1.0') or the key of an installed "
+            "ControlNet preset (e.g. 'controlnet_sd15_canny')."
+        ),
     )
     controlnet_conditioning_scale: float = Field(1.0, ge=0.0, le=2.0)
     controlnet_guidance_start: float = Field(0.0, ge=0.0, le=1.0)

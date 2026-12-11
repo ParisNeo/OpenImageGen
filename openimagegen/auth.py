@@ -48,6 +48,13 @@ PBKDF2_ITERATIONS = 200_000
 # practical, day-to-day use. Overridable via ``[auth].session_ttl_days``.
 DEFAULT_SESSION_TTL_SECONDS = 90 * 24 * 3600
 
+# Online brute-force guard for the password login flow. The registration path
+# already has a per-IP throttle; password login is the other unauthenticated
+# credential surface, so it gets a per-username sliding window. Five failures
+# in fifteen minutes is generous for humans and crippling for scripted guessing.
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+
 #: Allowed registration policies.
 REGISTRATION_MODES = ("disabled", "approval", "open")
 
@@ -118,6 +125,12 @@ def _hash_password(password: str, salt_hex: str) -> str:
     salt = bytes.fromhex(salt_hex)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
     return digest.hex()
+
+
+# Throwaway salt/digest used to keep password verification cost identical for
+# unknown usernames, so response timing cannot be used to enumerate accounts.
+_DUMMY_SALT = os.urandom(16).hex()
+_DUMMY_HASH = _hash_password("openimagegen-dummy-password", _DUMMY_SALT)
 
 
 def _hash_session(token: str) -> str:
@@ -198,6 +211,7 @@ class AuthManager:
         self.pending: Dict[str, _PendingRegistration] = {}
         self.registration_mode = "disabled"
         self.registration_throttle = _RegistrationThrottle()
+        self._login_attempts: Dict[str, List[float]] = {}
         self.session_ttl_seconds = DEFAULT_SESSION_TTL_SECONDS
         self.reload(config)
 
@@ -437,19 +451,66 @@ class AuthManager:
             self.reload(self.config)
 
     def verify_password(self, user_id: str, password: str) -> bool:
-        """Constant-time password check for ``user_id``."""
+        """Constant-time password check that does not leak account existence.
+
+        For an unknown username (or an API-key-only account with no password) we
+        still pay the full PBKDF2 cost against a throwaway digest, so an attacker
+        cannot distinguish valid from invalid accounts by measuring response time.
+        """
         with self.lock:
             record = self.records.get(user_id)
-            if not record or not record.password_hash or not record.password_salt:
-                return False
-            candidate = _hash_password(password, record.password_salt)
-            return hmac.compare_digest(candidate, record.password_hash)
+            if record and record.password_hash and record.password_salt:
+                salt = record.password_salt
+                expected = record.password_hash
+            else:
+                salt = _DUMMY_SALT
+                expected = _DUMMY_HASH
+        candidate = _hash_password(password, salt)
+        return hmac.compare_digest(candidate, expected)
+
+    def _login_blocked(self, user_id: str) -> bool:
+        """Return True while ``user_id`` has exhausted its login attempt budget."""
+        now = time.time()
+        with self.lock:
+            recent = [t for t in self._login_attempts.get(user_id, [])
+                      if t >= now - LOGIN_WINDOW_SECONDS]
+            if recent:
+                self._login_attempts[user_id] = recent
+            else:
+                self._login_attempts.pop(user_id, None)
+            return len(recent) >= LOGIN_MAX_ATTEMPTS
+
+    def _record_login_failure(self, user_id: str) -> None:
+        """Append a failed login attempt, pruning entries older than the window."""
+        now = time.time()
+        with self.lock:
+            recent = [t for t in self._login_attempts.get(user_id, [])
+                      if t >= now - LOGIN_WINDOW_SECONDS]
+            recent.append(now)
+            self._login_attempts[user_id] = recent
+
+    def _clear_login_failures(self, user_id: str) -> None:
+        """Reset the failure window after a successful authentication."""
+        with self.lock:
+            self._login_attempts.pop(user_id, None)
 
     # -------------------------------------------------------------- sessions
     def login(self, user_id: str, password: str) -> str:
-        """Authenticate by password and return a fresh session token (cookie)."""
+        """Authenticate by password and return a fresh session token (cookie).
+
+        Failed attempts are rate-limited per username so the long-lived password
+        flow cannot be brute-forced online; the check runs before verification so
+        an attacker cannot keep guessing (or probing timing) while locked out.
+        """
+        if self._login_blocked(user_id):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Try again later.",
+            )
         if not self.verify_password(user_id, password):
+            self._record_login_failure(user_id)
             raise HTTPException(status_code=401, detail="Invalid username or password.")
+        self._clear_login_failures(user_id)
         return self.create_session(user_id)
 
     def create_session(self, user_id: str, ttl_seconds: Optional[int] = None) -> str:

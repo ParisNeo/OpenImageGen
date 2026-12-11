@@ -14,11 +14,25 @@ other workflows as a single node.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Dict
 
 from .base import BaseWorkflowNode, NodeExecutionContext, NodeSpec
 
 logger = logging.getLogger("OpenImageGen.nodes.subworkflow")
+
+# A sub-workflow runs its inner graph inline. Without a ceiling, a
+# self-referential (or mutually-referential) sub-workflow recurses until the
+# interpreter raises RecursionError, burning a worker thread and its memory per
+# run (CWE-674). Nesting is tracked per thread because generation executes on a
+# thread pool; the cap bounds legitimate composition depth while stopping
+# runaway recursion far below the interpreter's own limit.
+_MAX_NESTING_DEPTH = 8
+_nesting = threading.local()
+
+
+def _current_depth() -> int:
+    return getattr(_nesting, "depth", 0)
 
 
 class SubWorkflowNode(BaseWorkflowNode):
@@ -40,6 +54,14 @@ class SubWorkflowNode(BaseWorkflowNode):
             WorkflowValidationError,
             execute_subworkflow_graph,
         )
+
+        depth = _current_depth()
+        if depth >= _MAX_NESTING_DEPTH:
+            raise ValueError(
+                f"Sub-workflow nesting exceeds the maximum depth of "
+                f"{_MAX_NESTING_DEPTH} (possible recursive definition in "
+                f"'{self.spec.type}')."
+            )
 
         inner = self._definition.get("definition") or {}
         if not inner.get("nodes"):
@@ -66,6 +88,7 @@ class SubWorkflowNode(BaseWorkflowNode):
                 continue
             overrides.setdefault(node_id, {})[field] = value
 
+        _nesting.depth = depth + 1
         try:
             values = execute_subworkflow_graph(
                 workflow,
@@ -75,6 +98,8 @@ class SubWorkflowNode(BaseWorkflowNode):
             )
         except WorkflowValidationError as error:
             raise ValueError(f"Sub-workflow '{self.spec.type}' failed: {error}") from error
+        finally:
+            _nesting.depth = depth
 
         result: Dict[str, Any] = {}
         for mapping in self._definition.get("outputs") or []:

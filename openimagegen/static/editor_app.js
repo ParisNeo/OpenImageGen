@@ -230,9 +230,15 @@
 
   // ---- Selection panel ----
   document.getElementById('selAll')?.addEventListener('click', () => {
-    editor.setSelection({ x: 0, y: 0, w: editor.width, h: editor.height });
+    if (window.EditorView?.selectAll) window.EditorView.selectAll();
+    else editor.setSelection({ x: 0, y: 0, w: editor.width, h: editor.height });
   });
-  document.getElementById('selNone')?.addEventListener('click', () => editor.clearSelection());
+  // Clear the view-side overlay too, otherwise the tint/handles linger on the
+  // canvas after the model thinks the selection is gone.
+  document.getElementById('selNone')?.addEventListener('click', () => {
+    if (window.EditorView?.clearSelection) window.EditorView.clearSelection();
+    else editor.clearSelection();
+  });
   document.getElementById('selInvert')?.addEventListener('click', () => {
     const sel = editor.selection;
     if (!sel) { editor.setSelection({ x: 0, y: 0, w: editor.width, h: editor.height }); return; }
@@ -527,9 +533,21 @@
   // Edit menu
   bindAction('mnUndo', () => editor.undo());
   bindAction('mnRedo', () => editor.redo());
-  bindAction('mnCut', () => { editor.cutSelection(); renderLayers(); });
-  bindAction('mnCopy', () => editor.copySelection());
-  bindAction('mnPaste', () => editor.pasteClipboard());
+  // Route clipboard actions through the view when available so region (wand /
+  // lasso) selections copy and cut only the selected pixels.
+  bindAction('mnCut', () => {
+    if (window.EditorView?.cutSelection) window.EditorView.cutSelection();
+    else editor.cutSelection();
+    renderLayers();
+  });
+  bindAction('mnCopy', () => {
+    if (window.EditorView?.copySelection) window.EditorView.copySelection();
+    else editor.copySelection();
+  });
+  bindAction('mnPaste', () => {
+    if (window.EditorView?.pasteClipboard) window.EditorView.pasteClipboard();
+    else editor.pasteClipboard();
+  });
 
   // Image menu
   bindAction('mnResize', openResize);
@@ -542,8 +560,14 @@
   bindAction('mnDelLayer', () => editor.deleteLayer());
 
   // Select menu
-  bindAction('mnSelAll', () => editor.setSelection({ x: 0, y: 0, w: editor.width, h: editor.height }));
-  bindAction('mnSelNone', () => editor.clearSelection());
+  bindAction('mnSelAll', () => {
+    if (window.EditorView?.selectAll) window.EditorView.selectAll();
+    else editor.setSelection({ x: 0, y: 0, w: editor.width, h: editor.height });
+  });
+  bindAction('mnSelNone', () => {
+    if (window.EditorView?.clearSelection) window.EditorView.clearSelection();
+    else editor.clearSelection();
+  });
 
   // ---- New canvas modal ----
   els.newModal?.querySelectorAll('[data-close]').forEach(btn => {

@@ -158,13 +158,27 @@ class Img2ImgNode(GenerationNode):
 
 @registry.register
 class ControlNetNode(BaseWorkflowNode):
+    # Family -> control type -> Hugging Face repo. The control type preset is
+    # resolved against the selected family so an SD1.5 checkpoint gets an SD1.5
+    # ControlNet and an SDXL checkpoint gets an SDXL one (mismatched pairs fail
+    # to load, so this guards the common mistake up front).
     _PRESET_MODELS = {
-        "canny": "xinsir/controlnet-canny-sdxl-1.0",
-        "depth": "xinsir/controlnet-depth-sdxl-1.0",
-        "pose": "xinsir/controlnet-openpose-sdxl-1.0",
-        "scribble": "xinsir/controlnet-scribble-sdxl-1.0",
-        "tile": "xinsir/controlnet-tile-sdxl-1.0",
-        "union": "xinsir/controlnet-union-sdxl-1.0",
+        "sdxl": {
+            "canny": "xinsir/controlnet-canny-sdxl-1.0",
+            "depth": "xinsir/controlnet-depth-sdxl-1.0",
+            "pose": "xinsir/controlnet-openpose-sdxl-1.0",
+            "scribble": "xinsir/controlnet-scribble-sdxl-1.0",
+            "tile": "xinsir/controlnet-tile-sdxl-1.0",
+            "union": "xinsir/controlnet-union-sdxl-1.0",
+        },
+        "sd15": {
+            "canny": "lllyasviel/control_v11p_sd15_canny",
+            "depth": "lllyasviel/control_v11f1p_sd15_depth",
+            "pose": "lllyasviel/control_v11p_sd15_openpose",
+            "scribble": "lllyasviel/control_v11p_sd15_scribble",
+            "tile": "lllyasviel/control_v11f1e_sd15_tile",
+            "lineart": "lllyasviel/control_v11p_sd15_lineart",
+        },
     }
 
     spec = NodeSpec(
@@ -182,16 +196,25 @@ class ControlNetNode(BaseWorkflowNode):
         outputs=[NodePort(slot="params", label="generation params", kind="params")],
         fields=[
             NodeField(
+                key="family", label="Model family", type="select", default="sdxl",
+                options=[
+                    {"value": "sdxl", "label": "SDXL \u2014 1024px models"},
+                    {"value": "sd15", "label": "SD1.5 \u2014 512px models"},
+                ],
+                help="Must match the connected checkpoint: SD1.5 and SDXL ControlNets are not interchangeable.",
+            ),
+            NodeField(
                 key="control_type", label="Control type", type="select", default="canny",
                 options=[
-                    {"value": "canny", "label": "Canny · edges"},
-                    {"value": "depth", "label": "Depth · structure"},
-                    {"value": "pose", "label": "Pose · OpenPose skeleton"},
-                    {"value": "scribble", "label": "Scribble · rough sketch"},
-                    {"value": "tile", "label": "Tile · detail/upscale"},
-                    {"value": "union", "label": "Union · multi-type (SDXL)"},
+                    {"value": "canny", "label": "Canny \u2014 edges"},
+                    {"value": "depth", "label": "Depth \u2014 structure"},
+                    {"value": "pose", "label": "Pose \u2014 OpenPose skeleton"},
+                    {"value": "scribble", "label": "Scribble \u2014 rough sketch"},
+                    {"value": "lineart", "label": "Lineart \u2014 clean lines (SD1.5)"},
+                    {"value": "tile", "label": "Tile \u2014 detail/upscale"},
+                    {"value": "union", "label": "Union \u2014 multi-type (SDXL)"},
                 ],
-                help="Picks the matching SDXL ControlNet checkpoint automatically.",
+                help="Picks the matching ControlNet checkpoint for the selected family.",
             ),
             NodeField(
                 key="controlnet_model", label="Custom ControlNet model (HF repo)", type="text",
@@ -230,10 +253,15 @@ class ControlNetNode(BaseWorkflowNode):
         model = str(params.get("controlnet_model", "")).strip()
         if not model:
             control_type = str(params.get("control_type", "canny")).strip().lower()
-            model = self._PRESET_MODELS.get(control_type, "")
+            family = str(params.get("family", "sdxl")).strip().lower()
+            family_models = self._PRESET_MODELS.get(family)
+            if family_models is None:
+                raise ValueError(f"Unknown ControlNet family '{family}'.")
+            model = family_models.get(control_type, "")
             if not model:
                 raise ValueError(
-                    f"Unknown control type '{control_type}'. Choose a preset or supply a model repo."
+                    f"Control type '{control_type}' has no {family} preset. "
+                    "Choose another type, another family, or supply a model repo."
                 )
         start = float(params.get("guidance_start", 0.0))
         end = float(params.get("guidance_end", 1.0))

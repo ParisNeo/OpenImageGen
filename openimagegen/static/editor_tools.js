@@ -27,6 +27,7 @@
     hardness: 1,
     flow: 0.18,           // airbrush flow multiplier
     fillTol: 24,
+    wandTol: 24,
     fg: '#10b981',
     bg: '#ffffff',
     maskMode: false,
@@ -42,6 +43,8 @@
     gradType: 'linear',
     selection: null,
     cropRect: null,
+    lassoPoints: null,    // freehand lasso polygon points [{x,y}]
+    wandRegion: null,     // magic-wand selection {mask,w,h,bbox,canvas}
     cloneSource: null,    // {x,y} set by alt-click
     cloneAnchor: null,    // {x,y} where the active stroke began
     cloneSnapshot: null,  // pixel snapshot captured at stroke start
@@ -95,6 +98,18 @@
   // ---- Rendering ----
   function draw() {
     if (!editor) return;
+    // A new document (new canvas / opened image / resize) invalidates any
+    // selection measured against the previous geometry — otherwise a stale
+    // bbox keeps clipping edits in the new, differently-sized document.
+    const docKey = editor.width + '×' + editor.height;
+    if (state.docKey !== docKey) {
+      if (state.docKey !== undefined) {
+        state.selection = null;
+        state.wandRegion = null;
+        state.lassoPoints = null;
+      }
+      state.docKey = docKey;
+    }
     const cssW = editor.width * editor.zoom;
     const cssH = editor.height * editor.zoom;
     const bw = Math.round(cssW * dpr);
@@ -126,11 +141,22 @@
       viewCtx.restore();
     }
 
-    if (state.selection) drawSelection(viewCtx, state.selection, z);
+    if (state.wandRegion && state.wandRegion.canvas) {
+      viewCtx.save();
+      viewCtx.globalAlpha = 0.34;
+      viewCtx.drawImage(state.wandRegion.canvas, 0, 0, cssW, cssH);
+      viewCtx.restore();
+    }
+    if (state.lassoPoints && state.lassoPoints.length > 1) {
+      drawLassoPath(viewCtx, state.lassoPoints, z);
+    } else if (state.selection) {
+      drawSelection(viewCtx, state.selection, z, { region: !!state.wandRegion });
+    }
     if (state.cropRect) drawCropOverlay(viewCtx, state.cropRect, z, cssW, cssH);
     if (state.symmetry !== 'off') drawSymmetryGuides(viewCtx, z, cssW, cssH);
     if (state.tool === 'clone' && state.cloneSource) drawCloneSource(viewCtx, z);
     applyStageLayout();
+    updateCursor();
     updateZoomLabel();
     if (textOverlayEl && !textOverlayEl.hidden) refreshTextOverlay(false);
   }
@@ -186,21 +212,73 @@
     }
   }
 
-  function drawSelection(ctx, sel, z) {
+  // Draw the selection overlay. A rectangular (marquee) selection gets the full
+  // treatment: tint, marching ants, corner handles and a size badge. A *region*
+  // selection (wand / lasso) is already painted pixel-accurately by its mask, so
+  // it only gets a faint dashes-only bounding box for orientation — drawing the
+  // rectangular tint/handles there made an irregular selection look like a
+  // marquee rectangle and hid the actual shape underneath.
+  function drawSelection(ctx, sel, z, { region = false } = {}) {
     const x = sel.x * z, y = sel.y * z, w = sel.w * z, h = sel.h * z;
     ctx.save();
+    if (region) {
+      // The region mask already paints the exact selected pixels. A rectangular
+      // outline here is actively misleading (it reads as a marquee selection),
+      // so a region selection draws no rectangle of any kind.
+      ctx.restore();
+      return;
+    }
+    // A translucent tint makes the selected area unmistakable on a busy photo —
+    // a dashed outline alone disappears over textured pixels.
+    ctx.fillStyle = 'rgba(16,185,129,0.16)';
+    ctx.fillRect(x, y, w, h);
     ctx.lineWidth = 1;
     ctx.strokeStyle = '#000';
-    ctx.setLineDash([4, 4]);
+    ctx.setLineDash([5, 4]);
     ctx.strokeRect(x + 0.5, y + 0.5, w, h);
-    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#10b981';
     ctx.lineDashOffset = 4;
     ctx.strokeRect(x + 0.5, y + 0.5, w, h);
     ctx.setLineDash([]);
     ctx.fillStyle = '#10b981';
+    ctx.strokeStyle = '#04150f';
     for (const [hx, hy] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]) {
-      ctx.fillRect(hx - 3, hy - 3, 6, 6);
+      ctx.fillRect(hx - 4, hy - 4, 8, 8);
+      ctx.strokeRect(hx - 4, hy - 4, 8, 8);
     }
+    if (w > 70 && h > 20) {
+      const label = `${Math.round(sel.w)} × ${Math.round(sel.h)}`;
+      ctx.font = '600 11px Inter, system-ui, sans-serif';
+      const tagW = ctx.measureText(label).width + 12;
+      ctx.fillStyle = 'rgba(4,21,15,0.85)';
+      ctx.fillRect(x + 2, y + 2, tagW, 18);
+      ctx.fillStyle = '#10b981';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, x + 8, y + 11);
+    }
+    ctx.restore();
+  }
+
+  function drawLassoPath(ctx, pts, z) {
+    if (!pts || pts.length < 2) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x * z, pts[0].y * z);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x * z, pts[i].y * z);
+    // Always close the path so the in-progress region reads as an area, not a
+    // stray pencil line, and preview the same tint the finished region uses.
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(16,185,129,0.28)';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = '#000';
+    ctx.setLineDash([5, 4]);
+    ctx.stroke();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#10b981';
+    ctx.lineDashOffset = 4;
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -265,8 +343,18 @@
   }
 
   function strokeSegment(from, to, extraAlpha = 1) {
+    const layer = editor && editor.active;
+    if (!state.maskMode && layer && state.wandRegion && state.wandRegion.canvas) {
+      withRegionMask(layer, () => strokeSegmentRaw(from, to, extraAlpha));
+      return;
+    }
+    strokeSegmentRaw(from, to, extraAlpha);
+  }
+
+  function strokeSegmentRaw(from, to, extraAlpha = 1) {
     const ctx = targetCtx();
     if (!ctx) return;
+    const clipped = clipToSelection(ctx);
     const size = state.size;
     const alpha = Math.min(1, state.opacity * extraAlpha);
     const composite = state.maskMode ? 'source-over'
@@ -329,14 +417,225 @@
       paintAt(W - from.x, H - from.y, W - to.x, H - to.y);
     }
 
+    if (clipped) ctx.restore();
     const layer = editor.active;
     if (!state.maskMode && layer) layer.invalidate();
+  }
+
+  // ---- Selection plumbing ----------------------------------------------------
+  // A selection is a bbox in image pixels plus an optional region mask (wand /
+  // lasso). Every destructive tool honours it, so making a selection actually
+  // *does* something: brush, eraser, shapes, gradient, fill, blur, smudge,
+  // clone and text are all clipped to the selected rectangle.
+  function selectionBounds() {
+    if (!editor) return null;
+    const sel = state.selection;
+    if (!sel || sel.w < 1 || sel.h < 1) return null;
+    if (sel.x <= 0 && sel.y <= 0 && sel.w >= editor.width && sel.h >= editor.height) return null;
+    return {
+      x0: Math.max(0, Math.floor(sel.x)),
+      y0: Math.max(0, Math.floor(sel.y)),
+      x1: Math.min(editor.width - 1, Math.ceil(sel.x + sel.w) - 1),
+      y1: Math.min(editor.height - 1, Math.ceil(sel.y + sel.h) - 1),
+    };
+  }
+
+  // Run `painter()` bounded by the active selection. Rectangular selections are
+  // clipped cheaply with a canvas path; pixel-region selections (wand / lasso)
+  // are enforced exactly by re-compositing the touched bbox through the region
+  // mask, so a stroke can never spill outside the irregular shape the user sees.
+  function withRegionMask(layer, painter) {
+    const bounds = selectionBounds();
+    const region = state.wandRegion;
+    if (!layer || !region || !region.canvas || !bounds) return painter();
+    const w = bounds.x1 - bounds.x0 + 1;
+    const h = bounds.y1 - bounds.y0 + 1;
+    const before = window.makeCanvas(w, h);
+    before.getContext('2d').drawImage(layer.canvas, bounds.x0, bounds.y0, w, h, 0, 0, w, h);
+    const result = painter();
+    const after = window.makeCanvas(w, h);
+    after.getContext('2d').drawImage(layer.canvas, bounds.x0, bounds.y0, w, h, 0, 0, w, h);
+    const actx = after.getContext('2d');
+    actx.globalCompositeOperation = 'destination-in';
+    actx.drawImage(region.canvas, bounds.x0, bounds.y0, w, h, 0, 0, w, h);
+    const ctx = layer.ctx;
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(bounds.x0, bounds.y0, w, h);
+    ctx.drawImage(before, bounds.x0, bounds.y0);
+    ctx.drawImage(after, bounds.x0, bounds.y0);
+    ctx.restore();
+    layer.invalidate();
+    return result;
+  }
+
+  // Install the active selection as a clip on `ctx`. Returns true when a clip
+  // was pushed and the caller therefore owes a ctx.restore().
+  function clipToSelection(ctx) {
+    const bounds = selectionBounds();
+    if (!bounds) return false;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(bounds.x0, bounds.y0, bounds.x1 - bounds.x0 + 1, bounds.y1 - bounds.y0 + 1);
+    ctx.clip();
+    return true;
+  }
+
+  // Region-aware clipboard: only the actually-selected pixels are copied, with
+  // their original position remembered so Paste drops them back in place.
+  function copySelectionContent() {
+    const layer = editor && editor.active;
+    if (!layer) return false;
+    const bounds = selectionBounds();
+    if (!bounds) {
+      editor.clipboard = layer.snapshot();
+      editor.clipboardOrigin = { x: 0, y: 0 };
+      announce('Copied the whole layer');
+      return true;
+    }
+    const w = bounds.x1 - bounds.x0 + 1;
+    const h = bounds.y1 - bounds.y0 + 1;
+    const out = window.makeCanvas(w, h);
+    const octx = out.getContext('2d');
+    octx.drawImage(layer.canvas, bounds.x0, bounds.y0, w, h, 0, 0, w, h);
+    if (state.wandRegion && state.wandRegion.canvas) {
+      octx.globalCompositeOperation = 'destination-in';
+      octx.drawImage(state.wandRegion.canvas, bounds.x0, bounds.y0, w, h, 0, 0, w, h);
+    }
+    editor.clipboard = out;
+    editor.clipboardOrigin = { x: bounds.x0, y: bounds.y0 };
+    announce('Copied selection');
+    return true;
+  }
+
+  // Erase the selected pixels. A rectangular selection clears its rect; a
+  // region selection (wand / lasso) is erased *through its mask* with
+  // `destination-out`, so only the irregular shape the user sees is removed —
+  // never the surrounding bbox corners.
+  function eraseSelectionContent() {
+    const layer = editor && editor.active;
+    if (!layer || layer.locked) return false;
+    const bounds = selectionBounds();
+    if (!bounds) return false;
+    const region = state.wandRegion;
+    if (region && region.canvas) {
+      const ctx = layer.ctx;
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.drawImage(region.canvas, 0, 0);
+      ctx.restore();
+    } else {
+      layer.ctx.clearRect(bounds.x0, bounds.y0, bounds.x1 - bounds.x0 + 1, bounds.y1 - bounds.y0 + 1);
+    }
+    layer.invalidate();
+    return true;
+  }
+
+  function cutSelectionContent() {
+    if (!copySelectionContent()) return false;
+    if (!eraseSelectionContent()) return false;
+    editor.commit('Cut');
+    draw();
+    return true;
+  }
+
+  function pasteClipboardContent() {
+    if (!editor || !editor.clipboard) return false;
+    const layer = editor.active || editor.addLayer({ name: 'Pasted' });
+    const at = editor.clipboardOrigin || { x: 0, y: 0 };
+    layer.ctx.drawImage(editor.clipboard, at.x, at.y);
+    layer.invalidate();
+    editor.commit('Paste');
+    draw();
+    return true;
+  }
+
+  function selectAll() {
+    if (!editor) return;
+    state.wandRegion = null;
+    state.lassoPoints = null;
+    state.selection = { x: 0, y: 0, w: editor.width, h: editor.height };
+    editor.setSelection(state.selection);
+    announceSelection(state.selection);
+    draw();
+  }
+
+  function clearSelectionState() {
+    const had = !!(state.selection || state.wandRegion || state.lassoPoints);
+    state.selection = null;
+    state.wandRegion = null;
+    state.lassoPoints = null;
+    state.cropRect = null;
+    if (editor) editor.clearSelection();
+    if (had) announce('Selection cleared');
+    draw();
+  }
+
+  function announce(text) {
+    const pill = document.getElementById('statusPill');
+    if (pill) pill.textContent = text;
+    try { window.EditorAI?.toast?.(text, 'success', 2400); } catch {}
+  }
+
+  function announceSelection(sel) {
+    if (!sel) { announce('Selection cleared'); return; }
+    announce(`Selection ${Math.round(sel.w)} × ${Math.round(sel.h)} — edits stay inside it (Esc to clear)`);
+  }
+
+  // Bounded, fast flood scan shared by the fill bucket and the magic wand.
+  // `match(pixelIndex)` and `paint(pixelIndex)` work on flat pixel indices.
+  // A typed-array stack marked on push caps the stack at w*h entries, so a
+  // large smooth region can never stall the UI or throw.
+  function floodSelect({ w, h, seedX, seedY, match, paint, contiguous = true, bounds = null }) {
+    if (contiguous) {
+      const seen = new Uint8Array(w * h);
+      const stack = new Int32Array(w * h);
+      const inside = bounds
+        ? (x, y) => x >= bounds.x0 && x <= bounds.x1 && y >= bounds.y0 && y <= bounds.y1
+        : () => true;
+      let sp = 0;
+      const seed = seedY * w + seedX;
+      seen[seed] = 1;
+      stack[sp++] = seed;
+      while (sp > 0) {
+        const p = stack[--sp];
+        if (!match(p)) continue;
+        paint(p);
+        const x = p % w;
+        const y = (p - x) / w;
+        if (x > 0 && !seen[p - 1] && inside(x - 1, y)) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+        if (x < w - 1 && !seen[p + 1] && inside(x + 1, y)) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+        if (y > 0 && !seen[p - w] && inside(x, y - 1)) { seen[p - w] = 1; stack[sp++] = p - w; }
+        if (y < h - 1 && !seen[p + w] && inside(x, y + 1)) { seen[p + w] = 1; stack[sp++] = p + w; }
+      }
+      return;
+    }
+    const x0 = bounds ? Math.max(0, bounds.x0) : 0;
+    const x1 = bounds ? Math.min(w - 1, bounds.x1) : w - 1;
+    const y0 = bounds ? Math.max(0, bounds.y0) : 0;
+    const y1 = bounds ? Math.min(h - 1, bounds.y1) : h - 1;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const p = y * w + x;
+        if (match(p)) paint(p);
+      }
+    }
   }
 
   // ---- Flood fill ----
   function floodFill(x, y, hex) {
     const layer = editor.active;
     if (!layer || state.maskMode || layer.locked) return;
+    if (state.wandRegion && state.wandRegion.canvas) {
+      withRegionMask(layer, () => floodFillRaw(x, y, hex));
+      return;
+    }
+    floodFillRaw(x, y, hex);
+  }
+
+  function floodFillRaw(x, y, hex) {
+    const layer = editor.active;
+    if (!layer) return;
     const w = layer.width, h = layer.height;
     x = Math.floor(x); y = Math.floor(y);
     if (x < 0 || y < 0 || x >= w || y >= h) return;
@@ -348,21 +647,18 @@
     const rgb = hexToRgbArray(hex);
     const tol = state.fillTol;
     if (Math.abs(sr - rgb[0]) < 2 && Math.abs(sg - rgb[1]) < 2 && Math.abs(sb - rgb[2]) < 2 && sa === 255) return;
-    const match = (i) => Math.abs(data[i] - sr) <= tol && Math.abs(data[i + 1] - sg) <= tol &&
-      Math.abs(data[i + 2] - sb) <= tol && Math.abs(data[i + 3] - sa) <= tol;
-    const stack = [x, y];
-    const seen = new Uint8Array(w * h);
-    while (stack.length) {
-      const py = stack.pop(); const px = stack.pop();
-      if (px < 0 || py < 0 || px >= w || py >= h) continue;
-      const p = py * w + px;
-      if (seen[p]) continue;
+    const match = (p) => {
       const i = p * 4;
-      if (!match(i)) continue;
-      seen[p] = 1;
-      data[i] = rgb[0]; data[i + 1] = rgb[1]; data[i + 2] = rgb[2]; data[i + 3] = 255;
-      stack.push(px + 1, py, px - 1, py, px, py + 1, px, py - 1);
-    }
+      return Math.abs(data[i] - sr) <= tol && Math.abs(data[i + 1] - sg) <= tol &&
+        Math.abs(data[i + 2] - sb) <= tol && Math.abs(data[i + 3] - sa) <= tol;
+    };
+    floodSelect({
+      w, h, seedX: x, seedY: y, match, contiguous: true, bounds: selectionBounds(),
+      paint: (p) => {
+        const i = p * 4;
+        data[i] = rgb[0]; data[i + 1] = rgb[1]; data[i + 2] = rgb[2]; data[i + 3] = 255;
+      },
+    });
     ctx.putImageData(img, 0, 0);
     layer.invalidate();
   }
@@ -371,6 +667,16 @@
   function blurAt(pt, radius) {
     const layer = editor.active;
     if (!layer || layer.locked || state.maskMode) return;
+    if (state.wandRegion && state.wandRegion.canvas) {
+      withRegionMask(layer, () => blurAtRaw(pt, radius));
+      return;
+    }
+    blurAtRaw(pt, radius);
+  }
+
+  function blurAtRaw(pt, radius) {
+    const layer = editor.active;
+    if (!layer) return;
     const ctx = layer.ctx;
     const r = Math.max(1, Math.round(radius));
     const size = r * 2;
@@ -379,6 +685,7 @@
     const sw = Math.min(size, layer.width - sx);
     const sh = Math.min(size, layer.height - sy);
     if (sw <= 0 || sh <= 0) return;
+    const clipped = clipToSelection(ctx);
     try {
       const snap = ctx.getImageData(sx, sy, sw, sh);
       const tmp = window.makeCanvas(sw, sh);
@@ -390,12 +697,23 @@
       ctx.drawImage(tmp, sx, sy);
       ctx.restore();
     } catch {}
+    if (clipped) ctx.restore();
     layer.invalidate();
   }
 
   function smudgeAt(from, to, strength) {
     const layer = editor.active;
     if (!layer || layer.locked || state.maskMode) return;
+    if (state.wandRegion && state.wandRegion.canvas) {
+      withRegionMask(layer, () => smudgeAtRaw(from, to, strength));
+      return;
+    }
+    smudgeAtRaw(from, to, strength);
+  }
+
+  function smudgeAtRaw(from, to, strength) {
+    const layer = editor.active;
+    if (!layer) return;
     const ctx = layer.ctx;
     const r = Math.max(1, Math.round(state.size / 2));
     const sx = Math.max(0, Math.round(from.x) - r);
@@ -403,6 +721,7 @@
     const sw = Math.min(r * 2, layer.width - sx);
     const sh = Math.min(r * 2, layer.height - sy);
     if (sw <= 0 || sh <= 0) return;
+    const clipped = clipToSelection(ctx);
     try {
       const snap = ctx.getImageData(sx, sy, sw, sh);
       const tmp = window.makeCanvas(sw, sh);
@@ -414,6 +733,7 @@
       ctx.drawImage(tmp, sx + dx, sy + dy);
       ctx.restore();
     } catch {}
+    if (clipped) ctx.restore();
     layer.invalidate();
   }
 
@@ -423,17 +743,27 @@
   function cloneAt(pt, source, snapshot) {
     const layer = editor.active;
     if (!layer || layer.locked || state.maskMode || !source || !snapshot) return false;
+    if (state.wandRegion && state.wandRegion.canvas) {
+      return withRegionMask(layer, () => cloneAtRaw(pt, source, snapshot));
+    }
+    return cloneAtRaw(pt, source, snapshot);
+  }
+
+  function cloneAtRaw(pt, source, snapshot) {
+    const layer = editor.active;
+    if (!layer) return false;
     const r = Math.max(1, Math.round(state.size / 2));
     const sx = Math.round(source.x) - r;
     const sy = Math.round(source.y) - r;
     if (sx < 0 || sy < 0 || sx + r * 2 > snapshot.width || sy + r * 2 > snapshot.height) {
       return false;
     }
+    const ctx = layer.ctx;
+    const clipped = clipToSelection(ctx);
     try {
       const snap = snapshot.getContext('2d').getImageData(sx, sy, r * 2, r * 2);
       const tmp = window.makeCanvas(r * 2, r * 2);
       tmp.getContext('2d').putImageData(snap, 0, 0);
-      const ctx = layer.ctx;
       ctx.save();
       ctx.globalAlpha = state.opacity;
       ctx.beginPath();
@@ -442,9 +772,11 @@
       ctx.drawImage(tmp, Math.round(pt.x) - r, Math.round(pt.y) - r);
       ctx.restore();
     } catch (err) {
+      if (clipped) ctx.restore();
       console.warn('Clone stamp failed:', err);
       return false;
     }
+    if (clipped) ctx.restore();
     layer.invalidate();
     return true;
   }
@@ -494,8 +826,18 @@
   }
 
   function commitShape(a, b) {
+    const layer = editor && editor.active;
+    if (!state.maskMode && layer && state.wandRegion && state.wandRegion.canvas) {
+      withRegionMask(layer, () => commitShapeRaw(a, b));
+      return;
+    }
+    commitShapeRaw(a, b);
+  }
+
+  function commitShapeRaw(a, b) {
     const ctx = targetCtx();
     if (!ctx) return;
+    const clipped = clipToSelection(ctx);
     ctx.save();
     ctx.globalAlpha = state.opacity;
     ctx.strokeStyle = brushColor();
@@ -510,13 +852,24 @@
     if (state.shapeFill && state.tool !== 'line') ctx.fill();
     else ctx.stroke();
     ctx.restore();
+    if (clipped) ctx.restore();
     if (!state.maskMode && editor.active) editor.active.invalidate();
   }
 
   // ---- Gradient ----
   function commitGradient(a, b) {
+    const layer = editor && editor.active;
+    if (!state.maskMode && layer && state.wandRegion && state.wandRegion.canvas) {
+      withRegionMask(layer, () => commitGradientRaw(a, b));
+      return;
+    }
+    commitGradientRaw(a, b);
+  }
+
+  function commitGradientRaw(a, b) {
     const ctx = targetCtx();
     if (!ctx) return;
+    const clipped = clipToSelection(ctx);
     ctx.save();
     ctx.globalAlpha = state.opacity;
     let grad;
@@ -535,6 +888,7 @@
       ctx.fillRect(0, 0, editor.width, editor.height);
     }
     ctx.restore();
+    if (clipped) ctx.restore();
     if (!state.maskMode && editor.active) editor.active.invalidate();
   }
 
@@ -765,6 +1119,8 @@
     if (!ts.value.trim()) { cancelText(); return; }
     const ctx = targetCtx();
     if (ctx) {
+      const paint = () => {
+      const clipped = clipToSelection(ctx);
       ctx.save();
       ctx.globalAlpha = state.opacity;
       ctx.fillStyle = ts.color;
@@ -784,6 +1140,14 @@
         ctx.fillText(line, anchorX, ts.y + i * lineHeight);
       });
       ctx.restore();
+      if (clipped) ctx.restore();
+      };
+      const layer = editor.active;
+      if (state.wandRegion && state.wandRegion.canvas && layer && !state.maskMode) {
+        withRegionMask(layer, paint);
+      } else {
+        paint();
+      }
       if (!state.maskMode && editor.active) editor.active.invalidate();
       editor.commit('Text');
     }
@@ -810,6 +1174,7 @@
     if (state.tool === 'hand' || state.spaceDown) {
       state.panning = true;
       state.last = { clientX: e.clientX, clientY: e.clientY, panX: editor.panX, panY: editor.panY };
+      updateCursor();
       return;
     }
     if (state.tool === 'picker') { pickColor(pt); return; }
@@ -873,7 +1238,28 @@
       openTextEditor(pt);
       return;
     }
-    if (state.tool === 'select' || state.tool === 'lasso' || state.tool === 'crop') {
+    if (state.tool === 'wand') {
+      applyMagicWand(pt, {
+        contiguous: !e.shiftKey,
+        tolerance: state.wandTol ?? state.fillTol,
+        // A fresh click must NOT be constrained by the previous wand result,
+        // otherwise every click after the first stays trapped inside that
+        // bbox and tolerance changes appear to do nothing. Alt+click opts in.
+        restrictToSelection: e.altKey,
+      });
+      return;
+    }
+    if (state.tool === 'lasso') {
+      state.drawing = true;
+      state.wandRegion = null;
+      state.lassoPoints = [{ x: pt.x, y: pt.y }];
+      state.start = { x: pt.x, y: pt.y };
+      state.last = pt;
+      draw();
+      return;
+    }
+    if (state.tool === 'select' || state.tool === 'crop') {
+      if (state.tool === 'select') state.wandRegion = null;
       state.drawing = true;
       state.start = { x: Math.round(pt.x), y: Math.round(pt.y) };
       state.last = pt;
@@ -951,7 +1337,14 @@
       state.selection = { x, y, w, h };
       draw();
     } else if (state.tool === 'lasso') {
-      state.last = pt;
+      if (state.lassoPoints) {
+        const prev = state.lassoPoints[state.lassoPoints.length - 1];
+        if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 1.5) {
+          state.lassoPoints.push({ x: pt.x, y: pt.y });
+          state.last = pt;
+          draw();
+        }
+      }
     } else if (state.tool === 'crop') {
       const x = Math.max(0, Math.min(state.start.x, pt.x));
       const y = Math.max(0, Math.min(state.start.y, pt.y));
@@ -973,9 +1366,123 @@
     }
   }
 
+  // ---- Lasso / magic wand selection ----
+  function finishLasso() {
+    const pts = state.lassoPoints;
+    if (!pts || pts.length < 3) {
+      clearSelectionState();
+      return;
+    }
+    // Build a region mask from the polygon so non-rectangular selections
+    // (and AI inpainting via setSelection bbox) work correctly.
+    const region = buildRegionFromPolygon(pts, editor.width, editor.height);
+    state.wandRegion = region;
+    state.selection = region.bbox;
+    editor.setSelection(region.bbox);
+    // Keep the outline visible but stop accumulating points.
+    state.lassoPoints = null;
+    state.last = null;
+    state.start = null;
+    state.drawing = false;
+    announceSelection(region.bbox);
+    draw();
+  }
+
+  // Rasterise a polygon into a selection mask (canvas + tight bbox).
+  function buildRegionFromPolygon(pts, w, h) {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const cctx = canvas.getContext('2d');
+    // Full-alpha mask: it doubles as the region clip, and `destination-in`
+    // would scale the painted opacity down if the mask itself were translucent.
+    // The translucent look is applied at draw time instead.
+    cctx.fillStyle = 'rgb(16,185,129)';
+    cctx.beginPath();
+    cctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) cctx.lineTo(pts[i].x, pts[i].y);
+    cctx.closePath();
+    cctx.fill();
+    let minX = w, minY = h, maxX = 0, maxY = 0;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    }
+    minX = Math.max(0, Math.floor(minX));
+    minY = Math.max(0, Math.floor(minY));
+    maxX = Math.min(w, Math.ceil(maxX));
+    maxY = Math.min(h, Math.ceil(maxY));
+    return { canvas, bbox: { x: minX, y: minY, w: Math.max(0, maxX - minX), h: Math.max(0, maxY - minY) } };
+  }
+
+  // Flood-select contiguous (or, when not contiguous, global) colour region
+  // from the composited image at the clicked point — the classic magic wand.
+  function applyMagicWand(pt, { contiguous = true, tolerance = 24, restrictToSelection = false } = {}) {
+    if (!editor) return;
+    const src = editor.compositeFull ? editor.compositeFull() : editor.composite();
+    const w = editor.width, h = editor.height;
+    const x = Math.floor(pt.x), y = Math.floor(pt.y);
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    const sc = document.createElement('canvas');
+    sc.width = w; sc.height = h;
+    const sctx = sc.getContext('2d');
+    sctx.drawImage(src, 0, 0);
+    let data;
+    try {
+      data = sctx.getImageData(0, 0, w, h).data;
+    } catch (err) {
+      console.warn('[wand] cannot sample the composite:', err);
+      announce('Cannot sample this image (cross-origin pixels).');
+      return;
+    }
+    const idx = (y * w + x) * 4;
+    const sr = data[idx], sg = data[idx + 1], sb = data[idx + 2], sa = data[idx + 3];
+    const match = (p) => {
+      const i = p * 4;
+      return Math.abs(data[i] - sr) <= tolerance && Math.abs(data[i + 1] - sg) <= tolerance &&
+        Math.abs(data[i + 2] - sb) <= tolerance && Math.abs(data[i + 3] - sa) <= tolerance;
+    };
+
+    const mask = document.createElement('canvas');
+    mask.width = w; mask.height = h;
+    const mctx = mask.getContext('2d');
+    const out = mctx.createImageData(w, h);
+    const od = out.data;
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+
+    floodSelect({
+      w, h, seedX: x, seedY: y, match, contiguous,
+      bounds: restrictToSelection ? selectionBounds() : null,
+      paint: (p) => {
+        const i = p * 4;
+        // Opaque mask pixels — see buildRegionFromPolygon for why.
+        od[i] = 16; od[i + 1] = 185; od[i + 2] = 129; od[i + 3] = 255;
+        const px = p % w, py = (p - px) / w;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      },
+    });
+
+    if (maxX < 0) {
+      clearSelectionState();
+      announce('Nothing to select there — try a higher tolerance.');
+      return;
+    }
+    mctx.putImageData(out, 0, 0);
+    const bbox = { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+    state.wandRegion = { canvas: mask, bbox };
+    state.selection = bbox;
+    editor.setSelection(bbox);
+    announceSelection(bbox);
+    draw();
+  }
+
+
   function pointerUp(e) {
     if (!editor) return;
-    if (state.panning) { state.panning = false; return; }
+    if (state.panning) { state.panning = false; updateCursor(); return; }
     if (!state.drawing) return;
     state.drawing = false;
     const pt = toImage(e.clientX, e.clientY);
@@ -1003,8 +1510,19 @@
       state.cloneAnchor = null;
       state.cloneCurrentSource = null;
     } else if (state.tool === 'select') {
-      if (!state.selection || state.selection.w < 2 || state.selection.h < 2) state.selection = null;
-      editor.setSelection(state.selection);
+      if (!state.selection || state.selection.w < 2 || state.selection.h < 2) {
+        clearSelectionState();
+      } else {
+        state.wandRegion = null;
+        state.selection = {
+          x: Math.round(state.selection.x), y: Math.round(state.selection.y),
+          w: Math.round(state.selection.w), h: Math.round(state.selection.h),
+        };
+        editor.setSelection(state.selection);
+        announceSelection(state.selection);
+      }
+    } else if (state.tool === 'lasso') {
+      finishLasso();
     } else if (state.tool === 'crop') {
       if (state.cropRect && state.cropRect.w >= 8 && state.cropRect.h >= 8) {
         editor.crop(state.cropRect);
@@ -1017,6 +1535,116 @@
     draw();
   }
 
+  // Which control groups each tool actually consumes. Anything not listed stays
+  // hidden, so selection tools no longer advertise a brush Size or Opacity they
+  // have no use for. `textOpts` is intentionally absent: the live text overlay
+  // superseded those inputs, so they stay retired.
+  const TOOL_CAPS = {
+    brush:    { size: 1, opacity: 1, hardness: 1 },
+    eraser:   { size: 1, opacity: 1, hardness: 1 },
+    airbrush: { size: 1, opacity: 1, hardness: 1, flow: 1 },
+    line:     { size: 1, opacity: 1 },
+    rect:     { size: 1, opacity: 1, shapeFill: 1 },
+    ellipse:  { size: 1, opacity: 1, shapeFill: 1 },
+    gradient: { opacity: 1, gradType: 1 },
+    blur:     { size: 1, opacity: 1 },
+    smudge:   { size: 1, opacity: 1 },
+    clone:    { size: 1, opacity: 1, cloneHint: 1 },
+    fill:     { tolerance: 1 },
+    wand:     { tolerance: 1 },
+  };
+
+  // Tools that neither paint nor tint anything, so the color swatch is noise.
+  const COLORLESS_TOOLS = new Set(['wand', 'select', 'lasso', 'move', 'crop', 'hand']);
+
+  // ---- Cursors ---------------------------------------------------------------
+  // The canvas hard-coded `cursor:crosshair`, so every tool felt identical. Each
+  // tool now carries its own glyph, and paint tools get a ring whose radius
+  // tracks the true on-screen brush size (size/2 × zoom) so aiming is honest.
+  function svgCursor(svg, hotX, hotY) {
+    return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hotX} ${hotY}, crosshair`;
+  }
+
+  // Draw the glyph twice — a wide black pass beneath a thin white one — so the
+  // cursor stays legible over both light and dark regions of an image.
+  function glyph(body, w = 24, h = 24) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" fill="none" stroke-linecap="round" stroke-linejoin="round">` +
+      `<g stroke="#000" stroke-width="4">${body}</g><g stroke="#fff" stroke-width="1.6">${body}</g></svg>`;
+  }
+
+  const PIXEL_TOOLS = new Set(['brush', 'eraser', 'airbrush', 'blur', 'smudge', 'clone']);
+
+  const TOOL_CURSORS = {
+    fill: svgCursor(glyph('<path d="M11 3l7 7-7 7-7-7 7-7z"/><path d="M18 16c1.2 1.6 1.8 2.6 1.8 3.3a1.8 1.8 0 0 1-3.6 0c0-.7.6-1.7 1.8-3.3z"/>'), 5, 19),
+    wand: svgCursor(glyph('<path d="M4 20L14 10"/><path d="M15 4l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4L11.7 7.3l2.4-.9z"/>'), 4, 20),
+    lasso: svgCursor(glyph('<path d="M20 9c0-3.3-3.6-6-8-6S4 5.7 4 9s3.6 6 8 6c1.2 0 2 .8 2 2s-1.6 2-2 3" stroke-dasharray="3 2"/>'), 12, 12),
+    select: svgCursor(glyph('<rect x="4" y="4" width="16" height="16" stroke-dasharray="3 2"/>'), 4, 4),
+    crop: svgCursor(glyph('<path d="M7 2v15h15M2 7h15v15"/>'), 7, 7),
+    move: svgCursor(glyph('<path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/>'), 12, 12),
+    picker: svgCursor(glyph('<path d="M17 3l4 4-3 3-4-4 3-3zM14 6L5 15v4h4l9-9"/>'), 5, 19),
+    gradient: svgCursor(glyph('<rect x="3" y="3" width="18" height="18"/><path d="M3 21L21 3"/>'), 12, 12),
+    text: 'text',
+    hand: 'grab',
+  };
+
+  function brushRingCursor(tool, screenRadius) {
+    const r = Math.max(3, Math.min(160, Math.round(screenRadius)));
+    const box = r * 2 + 6;
+    const c = box / 2;
+    const dash = tool === 'eraser' ? ' stroke-dasharray="4 3"' : '';
+    const body = `<circle cx="${c}" cy="${c}" r="${r}"${dash}/>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${box}" height="${box}" viewBox="0 0 ${box} ${box}" fill="none">` +
+      `<g stroke="#000" stroke-opacity="0.75" stroke-width="3">${body}</g>` +
+      `<g stroke="#fff" stroke-width="1.4">${body}</g></svg>`;
+    return svgCursor(svg, Math.round(c), Math.round(c));
+  }
+
+  // Recompute the canvas cursor. Cheap and idempotent: the data URI is only
+  // rebuilt when the tool, pan state or the rounded on-screen brush radius
+  // actually changes, so calling it from draw() on every frame is fine.
+  let cursorKey = '';
+  function updateCursor() {
+    if (!view) return;
+    const zoom = editor ? editor.zoom : 1;
+    const radius = PIXEL_TOOLS.has(state.tool) ? (state.size / 2) * zoom : 0;
+    const key = [
+      state.tool,
+      state.panning ? 'drag' : state.spaceDown ? 'pan' : 'idle',
+      PIXEL_TOOLS.has(state.tool) ? Math.round(Math.min(160, radius)) : 0,
+    ].join('|');
+    if (key === cursorKey) return;
+    cursorKey = key;
+    let cursor;
+    if (state.panning) cursor = 'grabbing';
+    else if (state.spaceDown) cursor = 'grab';
+    else if (PIXEL_TOOLS.has(state.tool)) cursor = brushRingCursor(state.tool, radius);
+    else cursor = TOOL_CURSORS[state.tool] || 'default';
+    view.style.cursor = cursor;
+  }
+
+  function applyToolOptions(name) {
+    const caps = TOOL_CAPS[name] || {};
+    const groups = [
+      ['optSizeGroup', !!caps.size],
+      ['optOpacityGroup', !!caps.opacity],
+      ['optHardnessGroup', !!caps.hardness],
+      ['airbrushOpts', !!caps.flow],
+      ['fillOpts', !!caps.tolerance],
+      ['shapeOpts', !!caps.shapeFill],
+      ['gradientOpts', !!caps.gradType],
+      ['cloneOpts', !!caps.cloneHint],
+      ['cbSizeGroup', !!caps.size],
+      ['cbTolGroup', !!caps.tolerance],
+    ];
+    for (const [id, on] of groups) {
+      const el = document.getElementById(id);
+      if (el) el.style.display = on ? 'flex' : 'none';
+    }
+    const colorInput = document.getElementById('cbColor');
+    if (colorInput) colorInput.style.display = COLORLESS_TOOLS.has(name) ? 'none' : '';
+    updateCursor();
+  }
+
   function setTool(name) {
     if (state.tool === 'text' && name !== 'text' && textOverlayEl && !textOverlayEl.hidden) {
       cancelText();
@@ -1026,21 +1654,13 @@
       state.cloneAnchor = null;
       state.cloneCurrentSource = null;
     }
+    // Leaving lasso/wand tools discards the in-progress region highlight.
+    if (state.tool === 'lasso' && name !== 'lasso') { state.lassoPoints = null; }
+    if (state.tool === 'wand' && name !== 'wand') { state.wandRegion = null; }
     state.tool = name;
     state.cropRect = null;
     document.querySelectorAll('.tool[data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === name));
-    const fillOpts = document.getElementById('fillOpts');
-    if (fillOpts) fillOpts.style.display = name === 'fill' ? 'flex' : 'none';
-    const shapeOpts = document.getElementById('shapeOpts');
-    if (shapeOpts) shapeOpts.style.display = ['rect', 'ellipse'].includes(name) ? 'flex' : 'none';
-    const gradOpts = document.getElementById('gradientOpts');
-    if (gradOpts) gradOpts.style.display = name === 'gradient' ? 'flex' : 'none';
-    const airOpts = document.getElementById('airbrushOpts');
-    if (airOpts) airOpts.style.display = name === 'airbrush' ? 'flex' : 'none';
-    const textOpts = document.getElementById('textOpts');
-    if (textOpts) textOpts.style.display = name === 'text' ? 'flex' : 'none';
-    const cloneOpts = document.getElementById('cloneOpts');
-    if (cloneOpts) cloneOpts.style.display = name === 'clone' ? 'flex' : 'none';
+    applyToolOptions(name);
     const label = name.charAt(0).toUpperCase() + name.slice(1);
     const cbToolName = document.getElementById('cbToolName');
     if (cbToolName) cbToolName.textContent = label;
@@ -1088,6 +1708,7 @@
     view.addEventListener('pointercancel', pointerUp);
 
     if (contextbar) contextbar.hidden = false;
+    applyToolOptions(state.tool);
 
     document.querySelectorAll('.tool[data-tool]').forEach(b => {
       b.addEventListener('click', () => {
@@ -1128,6 +1749,7 @@
       document.getElementById('brushSizeVal').textContent = size.value;
       const cbSize = document.getElementById('cbSize');
       if (cbSize) cbSize.value = size.value;
+      updateCursor();
     });
     const opacity = document.getElementById('brushOpacity');
     opacity?.addEventListener('input', () => {
@@ -1149,23 +1771,28 @@
       state.size = Math.max(1, Math.min(400, +e.target.value || 1));
       if (size) size.value = state.size;
       document.getElementById('brushSizeVal').textContent = state.size;
+      updateCursor();
     });
+    // Tolerance is shared by the bucket and the wand, and mirrored into the
+    // floating context bar so the control is where the user is actually looking.
     const fillTol = document.getElementById('fillTol');
-    fillTol?.addEventListener('input', () => {
-      state.fillTol = +fillTol.value;
-      document.getElementById('fillTolVal').textContent = fillTol.value;
-    });
+    const cbTol = document.getElementById('cbTol');
+    function setTolerance(value) {
+      const v = Math.max(0, Math.min(255, Math.round(value)));
+      state.fillTol = v;
+      state.wandTol = v;
+      if (fillTol) fillTol.value = v;
+      if (cbTol) cbTol.value = v;
+      const label = document.getElementById('fillTolVal');
+      if (label) label.textContent = String(v);
+    }
+    fillTol?.addEventListener('input', () => setTolerance(+fillTol.value));
+    cbTol?.addEventListener('input', () => setTolerance(+cbTol.value));
     document.getElementById('shapeFill')?.addEventListener('change', (e) => {
       state.shapeFill = e.target.checked;
     });
     document.getElementById('gradType')?.addEventListener('change', (e) => {
       state.gradType = e.target.value;
-    });
-    document.getElementById('textSize')?.addEventListener('input', (e) => {
-      state.textSize = +e.target.value || 32;
-    });
-    document.getElementById('textValue')?.addEventListener('input', (e) => {
-      state.textValue = e.target.value;
     });
 
     // Color pickers
@@ -1184,35 +1811,36 @@
     // Keyboard shortcuts
     document.addEventListener('keydown', (e) => {
       if (e.target.matches('input,textarea,select')) return;
-      if (e.code === 'Space') { state.spaceDown = true; }
+      if (e.code === 'Space') { state.spaceDown = true; updateCursor(); }
       if (e.ctrlKey || e.metaKey) {
         if (e.key === 'z') { e.preventDefault(); (e.shiftKey ? editor.redo() : editor.undo()); }
         if (e.key === 'y') { e.preventDefault(); editor.redo(); }
-        if (e.key === 'a') { e.preventDefault(); editor.setSelection({ x: 0, y: 0, w: editor.width, h: editor.height }); }
-        if (e.key === 'c') { e.preventDefault(); editor.copySelection(); }
-        if (e.key === 'x') { e.preventDefault(); editor.cutSelection(); }
-        if (e.key === 'v') { e.preventDefault(); editor.pasteClipboard(); }
+        if (e.key === 'a') { e.preventDefault(); selectAll(); }
+        if (e.key === 'd') { e.preventDefault(); clearSelectionState(); }
+        if (e.key === 'c') { e.preventDefault(); copySelectionContent(); }
+        if (e.key === 'x') { e.preventDefault(); cutSelectionContent(); }
+        if (e.key === 'v') { e.preventDefault(); pasteClipboardContent(); }
         return;
       }
       const map = {
         b: 'brush', e: 'eraser', f: 'fill', l: 'line', r: 'rect', o: 'ellipse',
-        i: 'picker', g: 'gradient', m: 'select', q: 'lasso', v: 'move', c: 'crop',
+        i: 'picker', g: 'gradient', m: 'select', q: 'lasso', w: 'wand', v: 'move', c: 'crop',
         h: 'hand', t: 'text', a: 'airbrush', u: 'blur', k: 'smudge', s: 'clone',
       };
       if (map[e.key.toLowerCase()]) { setTool(map[e.key.toLowerCase()]); }
       if (e.key === 'x') { [state.fg, state.bg] = [state.bg, state.fg]; syncColorInputs(); }
-      if (e.key === 'Escape') { state.selection = null; state.cropRect = null; editor.clearSelection(); draw(); }
+      if (e.key === 'Escape') { clearSelectionState(); }
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (state.selection && editor.active && !editor.active.locked) {
-          const { x, y, w, h } = state.selection;
-          editor.active.ctx.clearRect(x, y, w, h);
-          editor.active.invalidate();
+        // Must clear only the selected PIXELS. Using the bbox here deleted the
+        // whole rectangle, wiping content outside an irregular region.
+        if (eraseSelectionContent()) {
           editor.commit('Delete selection');
+          draw();
         }
       }
     });
     document.addEventListener('keyup', (e) => {
-      if (e.code === 'Space') state.spaceDown = false;
+      if (e.code === 'Space') { state.spaceDown = false; updateCursor(); }
     });
 
     window.addEventListener('resize', () => { if (editor) fit(); });
@@ -1283,7 +1911,14 @@
     syncColorInputs();
     window.addEventListener('oig:color', (e) => { state.fg = e.detail.fg; syncColorInputs(); });
 
-    window.EditorView = { draw, fit, zoomBy, setTool, setMaskMode };
+    window.EditorView = {
+      draw, fit, zoomBy, setTool, setMaskMode,
+      selectAll, clearSelection: clearSelectionState,
+      copySelection: copySelectionContent,
+      cutSelection: cutSelectionContent,
+      pasteClipboard: pasteClipboardContent,
+      eraseSelection: eraseSelectionContent,
+    };
   }
 
   window.EditorView = window.EditorView || {};

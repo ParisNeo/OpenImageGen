@@ -116,3 +116,66 @@ def download_model(
             on_error(friendly)
         logger.error(f"Failed to download {model_name}: {friendly}")
         return False
+
+
+# Common weight filenames shipped by ControlNet repos in diffusers format.
+_CONTROLNET_WEIGHT_FILES = (
+    "diffusion_pytorch_model.safetensors",
+    "diffusion_pytorch_model.fp16.safetensors",
+    "diffusion_pytorch_model.bin",
+)
+
+
+def controlnet_weights_cached(repo_id: str, cache_dir: str) -> bool:
+    """Return True if a ControlNet repo's config and weights are cached locally.
+
+    Checks ``config.json`` plus any known weight file so a half-finished
+    download (config present, weights missing) is not treated as installed.
+    """
+    if not repo_id:
+        return False
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except Exception:  # pragma: no cover - huggingface_hub is a hard dep
+        return False
+    config = try_to_load_from_cache(repo_id=repo_id, filename="config.json", cache_dir=cache_dir)
+    if not config or not Path(str(config)).is_file():
+        return False
+    for filename in _CONTROLNET_WEIGHT_FILES:
+        cached = try_to_load_from_cache(repo_id=repo_id, filename=filename, cache_dir=cache_dir)
+        if cached and Path(str(cached)).is_file():
+            return True
+    return False
+
+
+def download_controlnet(
+    repo_id: str,
+    cache_dir: str,
+    progress_callback: Optional[Callable[[int], None]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """Download a ControlNet checkpoint into the shared model cache.
+
+    Fetches only the small set of files a ControlNet needs (config + weights),
+    never the base pipeline. On failure the actionable message is reported
+    through ``on_error`` so a download job can surface it to the UI.
+    """
+    logger.info(f"Starting ControlNet download for {repo_id} into {cache_dir}...")
+    try:
+        from huggingface_hub import snapshot_download
+        from .models.base import create_progress_tqdm
+
+        snapshot_download(
+            repo_id=repo_id,
+            cache_dir=cache_dir,
+            allow_patterns=["*.json", "*.txt", "*.safetensors", "*.bin"],
+            tqdm_class=create_progress_tqdm(progress_callback),
+        )
+        logger.info(f"Successfully downloaded ControlNet {repo_id}.")
+        return True
+    except Exception as error:
+        friendly = _friendly_download_error(repo_id, error)
+        if on_error is not None:
+            on_error(friendly)
+        logger.error(f"Failed to download ControlNet {repo_id}: {friendly}")
+        return False

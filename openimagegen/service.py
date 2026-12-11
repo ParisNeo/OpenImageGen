@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,12 @@ from .websocket_manager import WebSocketManager
 
 logger = logging.getLogger("OpenImageGen.service")
 
+# Upload identifiers are server-generated UUIDs. Restrict them to a safe
+# filename alphabet so an attacker-controlled id (init_image_id,
+# mask_image_id, controlnet_image_id, or a workflow image reference) can never
+# traverse out of the uploads directory (CWE-22).
+_UPLOAD_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 
 class ImageGenService:
     """Coordinates configuration, model adapters, job execution, and cleanup."""
@@ -48,6 +55,10 @@ class ImageGenService:
         self.models_config: Dict[str, Any] = self.config.get("models", {})
         self.settings: Dict[str, Any] = self.config.get("settings", {})
         self.generation_defaults: Dict[str, Any] = self.config.get("generation", {})
+        # Installed ControlNet presets keyed by stable key -> {name, family,
+        # control_type, label}. Kept separate from pipelines: ControlNets are
+        # conditioning add-ons paired with a compatible base checkpoint.
+        self.controlnets_config: Dict[str, Any] = self.config.setdefault("controlnets", {})
 
         self.default_model: Optional[str] = self.settings.get(
             "default_model",
@@ -600,6 +611,90 @@ class ImageGenService:
         logger.info(f"Job {job_id} cancelled.")
         return True
 
+    def _is_controlnet_downloaded(self, repo_id: Optional[str]) -> bool:
+        """Whether a ControlNet repo's weights are cached locally."""
+        if not repo_id:
+            return False
+        from .downloads import controlnet_weights_cached
+        return controlnet_weights_cached(repo_id, str(self.model_cache_dir))
+
+    def list_controlnets(self) -> List[Dict[str, Any]]:
+        """Return every installed ControlNet entry and its on-disk state."""
+        entries: List[Dict[str, Any]] = []
+        for key, info in self.controlnets_config.items():
+            repo = info.get("name")
+            entries.append({
+                "key": key,
+                "name": repo,
+                "label": info.get("label") or key,
+                "family": info.get("family"),
+                "control_type": info.get("control_type"),
+                "downloaded": self._is_controlnet_downloaded(repo),
+            })
+        return entries
+
+    def install_controlnet(self, preset_id: str) -> Dict[str, Any]:
+        """Persist a ControlNet catalog preset and start downloading its weights.
+
+        The preset entry is saved to ``config["controlnets"]`` so it survives a
+        restart and can be selected by key. If the weights are not already
+        cached, a background download job is started and returned.
+        """
+        from .config import save_config
+        from .controlnet_catalog import CONTROLNET_PRESETS, build_controlnet_config
+
+        if preset_id not in CONTROLNET_PRESETS:
+            raise ValueError(f"Unknown ControlNet preset '{preset_id}'.")
+
+        preset = CONTROLNET_PRESETS[preset_id]
+        key = preset["key"]
+        repo = preset["repository"]
+        newly_installed = key not in self.controlnets_config
+        if newly_installed:
+            entry = build_controlnet_config(preset_id)
+            self.controlnets_config[key] = entry
+            self.config.setdefault("controlnets", {})[key] = entry
+            try:
+                save_config(self.config)
+            except Exception as error:
+                self.controlnets_config.pop(key, None)
+                self.config.get("controlnets", {}).pop(key, None)
+                raise ValueError(f"Could not save configuration: {error}") from error
+
+        download_job = None
+        if not self._is_controlnet_downloaded(repo):
+            download_job = self._start_controlnet_download(repo, preset["title"])
+
+        return {
+            "key": key,
+            "name": repo,
+            "installed": True,
+            "newly_installed": newly_installed,
+            "download_started": bool(
+                download_job and download_job.get("status") in {"pending", "running"}
+            ),
+            "download_job": download_job,
+            "downloaded": self._is_controlnet_downloaded(repo),
+        }
+
+    def _start_controlnet_download(self, repo_id: str, label: str) -> Dict[str, Any]:
+        """Schedule a ControlNet weight download as an observable job."""
+        from .downloads import download_controlnet
+
+        def worker(report: Callable[[Optional[int], str], None]) -> Dict[str, bool]:
+            def on_progress(pct: int) -> None:
+                report(pct, f"Downloading ControlNet weights ({pct}%)")
+
+            return {
+                repo_id: download_controlnet(
+                    repo_id,
+                    str(self.model_cache_dir),
+                    progress_callback=on_progress,
+                )
+            }
+
+        return self.download_jobs.submit(label, [repo_id], worker)
+
     def preload_models(
         self,
         model_keys: Optional[List[str]] = None,
@@ -881,11 +976,37 @@ class ImageGenService:
         self.ws_manager.notify_sync(job_id, payload)
 
 
-    def save_upload(self, image: Any, image_id: str) -> Path:
-        """Save an uploaded image to the uploads folder."""
-        filepath = self.uploads_folder / f"{image_id}.png"
+    def _upload_file(self, image_id: str, prefix: str = "") -> Optional[Path]:
+        """Return an existing file inside ``uploads_folder`` for ``image_id``.
+
+        Enforces two independent guards so a traversal payload cannot escape:
+        the id must match the safe UUID alphabet, and the resolved path must
+        stay inside the resolved uploads directory (defends against ``..``
+        sequences and absolute paths on any OS, CWE-22).
+        """
+        if not isinstance(image_id, str) or not _UPLOAD_ID_PATTERN.match(image_id):
+            return None
+        root = self.uploads_folder.resolve()
+        filepath = (root / f"{prefix}{image_id}.png").resolve()
+        try:
+            filepath.relative_to(root)
+        except ValueError:
+            return None
+        return filepath if filepath.is_file() else None
+
+    def _write_upload(self, image: Any, image_id: str, prefix: str = "") -> Path:
+        """Persist ``image`` under a validated id, or raise ``ValueError``."""
+        if not isinstance(image_id, str) or not _UPLOAD_ID_PATTERN.match(image_id):
+            raise ValueError("Invalid upload identifier.")
+        root = self.uploads_folder.resolve()
+        filepath = (root / f"{prefix}{image_id}.png").resolve()
+        filepath.relative_to(root)
         image.save(filepath, "PNG")
         return filepath
+
+    def save_upload(self, image: Any, image_id: str) -> Path:
+        """Save an uploaded image to the uploads folder."""
+        return self._write_upload(image, image_id)
 
     def save_mask(self, mask_image: Any, mask_id: str) -> Path:
         """Persist a single-channel mask as a greyscale PNG.
@@ -895,19 +1016,15 @@ class ImageGenService:
         upload any RGB image (transparent cutouts, painted canvases) and always
         get a well-formed mask.
         """
-        filepath = self.uploads_folder / f"mask_{mask_id}.png"
-        mask_image.convert("L").save(filepath, "PNG")
-        return filepath
+        return self._write_upload(mask_image.convert("L"), mask_id, prefix="mask_")
 
     def get_mask_path(self, mask_id: str) -> Optional[Path]:
-        """Return the path to a stored mask, or None if not found."""
-        filepath = self.uploads_folder / f"mask_{mask_id}.png"
-        return filepath if filepath.exists() else None
+        """Return the path to a stored mask, or None if not found or unsafe."""
+        return self._upload_file(mask_id, prefix="mask_")
 
     def get_upload_path(self, image_id: str) -> Optional[Path]:
-        """Return the path to an uploaded image, or None if not found."""
-        filepath = self.uploads_folder / f"{image_id}.png"
-        return filepath if filepath.exists() else None
+        """Return the path to an uploaded image, or None if not found or unsafe."""
+        return self._upload_file(image_id)
 
     def _load_controlnet_request(
         self, request: Any, adapter: Any, model_key: str
@@ -925,8 +1042,8 @@ class ImageGenService:
         if not adapter.supports_controlnet():
             raise ValueError(
                 f"Model '{model_key}' ({adapter.type_name}) does not support ControlNet. "
-                "Choose an SDXL model (controlnet is implemented for the stable_diffusion_xl "
-                "adapter)."
+                "Choose a Stable Diffusion 1.5 or SDXL model (ControlNet is implemented "
+                "for the stable_diffusion and stable_diffusion_xl adapters)."
             )
         model = getattr(request, "controlnet_model", None)
         if not model:
@@ -934,6 +1051,14 @@ class ImageGenService:
                 "controlnet_model is required when controlnet_image_id is provided. "
                 "Set a custom ControlNet repo or pick a control type preset in the "
                 "ControlNet node."
+            )
+        resolved = self._resolve_controlnet_repo(model)
+        family = self._controlnet_family_for(resolved)
+        if family and family != adapter.type_name:
+            raise ValueError(
+                f"ControlNet '{model}' is for the {family} family but model "
+                f"'{model_key}' is {adapter.type_name}. Pick a ControlNet that "
+                "matches the selected checkpoint."
             )
         path = self.get_upload_path(image_id)
         if path is None:
@@ -947,16 +1072,40 @@ class ImageGenService:
                 f"Could not open ControlNet image '{image_id}': {error}"
             ) from error
 
-    @staticmethod
+    def _resolve_controlnet_repo(self, model: Optional[str]) -> Optional[str]:
+        """Resolve an installed ControlNet key to its Hugging Face repo id.
+
+        A caller may pass either a raw HF repo id (``owner/repo``) or the stable
+        key of an installed catalog entry (e.g. ``controlnet_sd15_canny``). Keys
+        are mapped to their repo so generation always receives a real repo id.
+        """
+        if not model:
+            return model
+        info = self.controlnets_config.get(model)
+        if info and info.get("name"):
+            return info["name"]
+        return model
+
+    def _controlnet_family_for(self, model: Optional[str]) -> Optional[str]:
+        """Return the adapter family an installed ControlNet is compatible with."""
+        if not model:
+            return None
+        for info in self.controlnets_config.values():
+            if info.get("name") == model:
+                return info.get("family")
+        return None
+
     def _controlnet_adapter_kwargs(
-        request: Any, image: Optional[PILImage.Image]
+        self, request: Any, image: Optional[PILImage.Image]
     ) -> Dict[str, Any]:
         """Build the kwargs passed to ``adapter.generate``/``generate_img2img``."""
         if image is None:
             return {}
         return {
             "controlnet_image": image,
-            "controlnet_model": getattr(request, "controlnet_model", None),
+            "controlnet_model": self._resolve_controlnet_repo(
+                getattr(request, "controlnet_model", None)
+            ),
             "controlnet_conditioning_scale": float(
                 getattr(request, "controlnet_conditioning_scale", 1.0)
             ),

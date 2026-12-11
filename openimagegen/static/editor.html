@@ -4,7 +4,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Studio · OpenImageGen</title>
+<title>Studio — OpenImageGen</title>
+<script src="/static/themes.js"></script>
 <style>
 :root{
   --bg-root:#0a0d12;--bg-secondary:#0f141b;--bg-tertiary:#151c25;--bg-input:#0b1017;
@@ -89,7 +90,9 @@ select{cursor:pointer}
   linear-gradient(45deg,transparent 75%,#2a323d 75%),
   linear-gradient(-45deg,transparent 75%,#2a323d 75%);
   background-size:18px 18px;background-position:0 0,0 9px,9px -9px,-9px 0}
-#view{position:absolute;inset:0;touch-action:none;cursor:crosshair}
+/* The cursor is set per-tool by editor_tools.js (updateCursor); keep a neutral
+   fallback here instead of forcing crosshair on every tool. */
+#view{position:absolute;inset:0;touch-action:none;cursor:default}
 
 #contextbar{position:absolute;left:50%;top:14px;transform:translateX(-50%);z-index:20;display:flex;align-items:center;gap:10px;padding:7px 14px;background:var(--panel-2);border:1px solid var(--border-strong);border-radius:11px;box-shadow:var(--shadow);font-size:12px;max-width:92%}
 #contextbar[hidden]{display:none}
@@ -195,6 +198,10 @@ body.landing #stage-wrap{background:radial-gradient(circle at 50% 40%,#0d131b,#0
 
 button.mini{padding:7px 10px;border-radius:7px;background:var(--panel-3);border:1px solid var(--border);font-size:11.5px;font-weight:650;color:var(--text-secondary);display:inline-flex;align-items:center;justify-content:center;gap:4px}
 button.mini:hover{border-color:var(--border-strong);color:var(--text-primary)}
+/* The UA `[hidden]{display:none}` rule is outranked by `button.mini{display:
+   inline-flex}`, which kept the mask buttons (Clear/Invert/Hide) permanently
+   visible even with the hidden attribute set. Restore the intended behaviour. */
+[hidden]{display:none!important}
 button.mini.accent{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
 .btn-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .btn-grid.four{grid-template-columns:repeat(4,1fr)}
@@ -436,17 +443,17 @@ body.landing #stage-wrap{background:radial-gradient(circle at 50% 38%,var(--pane
   <span class="opt-tool-name" id="optToolName">Brush</span>
   <div class="opt-sep"></div>
 
-  <div class="opt-group">
+  <div class="opt-group" id="optSizeGroup">
     <span class="opt-label">Size</span>
     <input type="range" id="brushSize" min="1" max="400" value="24">
     <span class="opt-val" id="brushSizeVal">24</span>
   </div>
-  <div class="opt-group">
+  <div class="opt-group" id="optOpacityGroup">
     <span class="opt-label">Opacity</span>
     <input type="range" id="brushOpacity" min="1" max="100" value="100">
     <span class="opt-val" id="brushOpacityVal">100%</span>
   </div>
-  <div class="opt-group">
+  <div class="opt-group" id="optHardnessGroup">
     <span class="opt-label">Hardness</span>
     <input type="range" id="brushHardness" min="0" max="100" value="100">
     <span class="opt-val" id="brushHardnessVal">100%</span>
@@ -469,12 +476,7 @@ body.landing #stage-wrap{background:radial-gradient(circle at 50% 38%,var(--pane
     <span class="opt-label">Type</span>
     <select id="gradType"><option value="linear">Linear</option><option value="radial">Radial</option></select>
   </div>
-  <div class="opt-group" id="textOpts" style="display:none">
-    <span class="opt-label">Text</span>
-    <input id="textValue" placeholder="Type and click canvas…" maxlength="120" style="width:170px">
-    <span class="opt-label">Size</span>
-    <input class="opt-num" id="textSize" type="number" value="32" min="8" max="256">
-  </div>
+
   <div class="opt-group" id="cloneOpts" style="display:none">
     <span class="hint" style="margin:0">Alt+click sets source · then drag to clone</span>
   </div>
@@ -518,6 +520,7 @@ body.landing #stage-wrap{background:radial-gradient(circle at 50% 38%,var(--pane
     <div class="tool-group-label">Select</div>
     <button class="tool" data-tool="select" title="Marquee (M)">⬚<small>Marquee</small></button>
     <button class="tool" data-tool="lasso" title="Lasso (Q)">✎<small>Lasso</small></button>
+    <button class="tool" data-tool="wand" title="Magic wand (W)">🪄<small>Wand</small></button>
     <button class="tool" data-tool="move" title="Move (V)">✥<small>Move</small></button>
     <button class="tool" data-tool="crop" title="Crop (C)">⌗<small>Crop</small></button>
     <button class="tool" data-tool="hand" title="Pan (H)">✋<small>Pan</small></button>
@@ -532,7 +535,10 @@ body.landing #stage-wrap{background:radial-gradient(circle at 50% 38%,var(--pane
       <span id="cbToolName">Brush</span>
       <div class="cb-sep"></div>
       <input type="color" id="cbColor" value="#10b981" title="Color">
-      <div style="display:flex;align-items:center;gap:5px">Size<input class="num2" id="cbSize" type="number" min="1" max="400" value="24"></div>
+      <div id="cbSizeGroup" style="display:flex;align-items:center;gap:5px">Size<input class="num2" id="cbSize" type="number" min="1" max="400" value="24"></div>
+      <div id="cbTolGroup" style="display:none;align-items:center;gap:5px" title="Magic wand / bucket tolerance">
+        Tol<input class="num2" id="cbTol" type="number" min="0" max="255" value="24">
+      </div>
       <div class="cb-sep"></div>
       <button class="mini" id="cbClearMask" hidden>Clear mask</button>
       <button class="mini" id="cbInvertMask" hidden>Invert mask</button>

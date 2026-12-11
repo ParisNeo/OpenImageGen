@@ -293,6 +293,15 @@
     injectStyles();
     applyCurrent(false);
 
+    /* [LOLLMS_DEBUG] startup trace — remove once theming is confirmed in-browser. */
+    try {
+        console.log('[LOLLMS_DEBUG] themes.js loaded; script src =',
+            (document.currentScript && document.currentScript.src) || 'unknown',
+            '| applied data-theme =', document.documentElement.dataset.theme,
+            '| style tag present =', !!document.getElementById('oig-theme-style'),
+            '| THEMES count =', THEMES.length);
+    } catch (e) { /* ignore */ }
+
     /* LATE: mount picker UI once the DOM is ready. */
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', initLate);
